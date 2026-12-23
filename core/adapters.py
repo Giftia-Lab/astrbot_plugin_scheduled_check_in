@@ -1603,7 +1603,7 @@ class NewApiAdapter(BaseCheckInAdapter):
             response, auth = await self._request_with_pow(
                 method, url, auth, self.checkin, POW_PURPOSE_CHECKIN, "签到"
             )
-            if auth.ok and self._turnstile_refusal_message(response):
+            if self._turnstile_refusal_message(response):
                 token, error = await self._turnstile_token()
                 if error:
                     return False, error, False
@@ -1627,7 +1627,7 @@ class NewApiAdapter(BaseCheckInAdapter):
                     POW_PURPOSE_CHECKIN,
                     "签到（携带 Turnstile token）",
                 )
-                refused = self._turnstile_refusal_message(response) if auth.ok else ""
+                refused = self._turnstile_refusal_message(response)
                 if refused:
                     return False, f"站点拒绝了 Turnstile 验证：{refused}", False
         except Exception as exc:

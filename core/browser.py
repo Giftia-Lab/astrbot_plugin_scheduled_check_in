@@ -96,17 +96,20 @@ _POLL_SECONDS = 0.5
 # move off the domain.
 _GRACE_SECONDS = 2.0
 
-_LAUNCH_ARGS = ("--disable-blink-features=AutomationControlled",)
+_LAUNCH_ARGS = (
+    "--disable-blink-features=AutomationControlled",
+    # WebGL must exist on a GPU-less Linux host; _TURNSTILE_INIT_SCRIPT masks
+    # the software renderer it reports. Passed explicitly instead of relying
+    # on Playwright's default args (versions differ).
+    "--enable-unsafe-swiftshader",
+)
 # Headless, the window has no frame (outer size equals inner), no scrollbars,
 # and under Playwright's viewport emulation a screen exactly the size of the
 # viewport. A window sized by itself (contexts get no viewport) over a desktop
 # screen with a taskbar, scrollbars left on, has a real window's proportions.
 _HEADLESS_ARGS = ("--window-size=1536,864", "--screen-info={0,0 1920x1080 workAreaBottom=48}")
 # Chromium switches Playwright adds that automation detectors look at (the
-# stealth Playwright fork Patchright strips the same set). --enable-unsafe-
-# swiftshader is kept on purpose: without it a GPU-less container has no WebGL
-# at all, which Cloudflare also rejects; its renderer is masked by
-# _TURNSTILE_INIT_SCRIPT instead.
+# stealth Playwright fork Patchright strips the same set).
 _IGNORED_DEFAULT_ARGS = (
     "--enable-automation",
     "--hide-scrollbars",
@@ -382,27 +385,25 @@ def _display_socket_accepts(path: str) -> bool:
 
 
 def display_available() -> bool:
-    """Whether DISPLAY or WAYLAND_DISPLAY names a display server that answers."""
+    """Whether DISPLAY points at an X11 server that answers.
+
+    Chromium uses X11 by default, so a Wayland-only session does not count:
+    on such a host _display_env() starts Xvfb instead.
+    """
     display = os.environ.get("DISPLAY", "").strip()
-    if display:
-        if display.startswith((":", "unix:")):
-            number = display.rsplit(":", 1)[-1].split(".", 1)[0]
-            # A bare ":0" is the local X socket; an abstract or TCP display
-            # cannot be checked this cheaply, so trust it.
-            if not number.isdigit() or _display_socket_accepts(f"/tmp/.X11-unix/X{number}"):
-                return True
-        else:
+    if not display or ":" not in display:
+        return False
+    host, _, rest = display.rpartition(":")
+    number = rest.split(".", 1)[0]
+    if not number.isdigit():
+        return False
+    if host in ("", "unix"):
+        return _display_socket_accepts(f"/tmp/.X11-unix/X{number}")
+    try:
+        with socket.create_connection((host.strip("[]"), 6000 + int(number)), timeout=0.2):
             return True
-    wayland = os.environ.get("WAYLAND_DISPLAY", "").strip()
-    if wayland:
-        path = wayland
-        if not os.path.isabs(path):
-            runtime = os.environ.get("XDG_RUNTIME_DIR", "")
-            if not runtime:
-                return False
-            path = os.path.join(runtime, path)
-        return _display_socket_accepts(path)
-    return False
+    except OSError:
+        return False
 
 
 _XVFB_LOCK = threading.Lock()
@@ -410,13 +411,19 @@ _XVFB_RESERVED: set[int] = set()
 _XVFB_LOCK_FDS: dict[int, int] = {}
 
 
-def _reserve_xvfb_number() -> int | None:
+def _reserve_xvfb_number(exclude: set[int] | None = None) -> int | None:
     """Pick and reserve a display number atomically, even across processes."""
     import fcntl
 
+    skip = exclude or set()
     with _XVFB_LOCK:
         for number in range(90, 190):
-            if number in _XVFB_RESERVED or os.path.exists(f"/tmp/.X11-unix/X{number}"):
+            if (
+                number in skip
+                or number in _XVFB_RESERVED
+                or os.path.exists(f"/tmp/.X11-unix/X{number}")
+                or os.path.exists(f"/tmp/.X{number}-lock")
+            ):
                 continue
             lock_path = os.path.join(tempfile.gettempdir(), f".astrbot-xvfb-{number}.lock")
             fd = -1
@@ -968,14 +975,16 @@ class BrowserSolver:
             xvfb = shutil.which("Xvfb")
             if not xvfb:
                 raise BrowserUnavailable(
-                    "有头浏览器需要显示环境（DISPLAY / WAYLAND_DISPLAY），当前没有；"
+                    "有头浏览器需要可用的 X11 显示环境（DISPLAY），当前没有；"
                     "请安装 Xvfb（例如 apt-get install -y xvfb）后重试，或在有桌面的机器上运行 AstrBot"
                 )
+            tried: set[int] = set()
             last_failure = ""
             for _attempt in range(3):
-                number = _reserve_xvfb_number()
+                number = _reserve_xvfb_number(tried)
                 if number is None:
                     raise BrowserUnavailable("找不到空闲的 X 显示编号来启动 Xvfb")
+                tried.add(number)
                 display = f":{number}"
                 try:
                     process = await asyncio.create_subprocess_exec(

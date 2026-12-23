@@ -902,7 +902,7 @@ class ScheduledCheckInPlugin(Star):
         settings["cf_browser_channels"] = list(BROWSER_CHANNELS)
         settings["cf_browser_installed"] = playwright_installed()
         settings["playwright"] = self._playwright_status()
-        settings["xvfb"] = xvfb_status()
+        settings["xvfb_status"] = xvfb_status()
         settings["curl_cffi"] = {**curl_cffi_status(), "reinstalling": reinstall_running()}
         settings["vault"] = self.db.vault_status()
         return json_response(settings)
@@ -1075,7 +1075,7 @@ class ScheduledCheckInPlugin(Star):
             return error_response(f"安装 Xvfb 失败：{exc}（完整输出见 AstrBot 日志）")
         return json_response({
             "status": "ok",
-            "xvfb": xvfb_status(),
+            "xvfb_status": xvfb_status(),
             "message": f"已安装 Xvfb（{executable}），现在可以取 Turnstile token",
         })
 

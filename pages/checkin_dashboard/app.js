@@ -3225,7 +3225,7 @@ function renderPlaywrightSetup() {
 function renderXvfbSetup() {
   const box = document.getElementById('xvfb-setup');
   if (!box) return;
-  const info = settings.xvfb || {};
+  const info = settings.xvfb_status || {};
   const button = document.getElementById('btn-install-xvfb');
   const status = document.getElementById('xvfb-status');
   const isLinux = info.linux === true || String(info.platform || '').startsWith('linux');
@@ -3359,8 +3359,8 @@ function installXvfb() {
       } catch (e) {
         data = { status: 'error', message: '安装 Xvfb 失败（详情见 AstrBot 日志）' };
       }
-      if (data?.status === 'ok' && data.xvfb) {
-        settings.xvfb = data.xvfb;
+      if (data?.status === 'ok' && data.xvfb_status) {
+        settings.xvfb_status = data.xvfb_status;
         renderXvfbSetup();
         showToast(data.message || 'Xvfb 已安装', 'success', 8000);
         return;
