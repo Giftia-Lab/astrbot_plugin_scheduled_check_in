@@ -149,9 +149,9 @@
       没有 GPU 的 Docker 容器里 WebGL 只有软件渲染（SwiftShader），插件同时把 `WEBGL_debug_renderer_info` 的
       vendor/renderer 包装成普通硬件显卡（仍保留原生 `toString`），并保留 `--enable-unsafe-swiftshader` 让 WebGL 可用。
       取得 Turnstile token 时改用**有头**浏览器；普通请求仍按你的无头设置。**不需要额外安装 Patchright 等依赖。**
-      有桌面的系统直接开窗口；没有显示器的 Linux / Docker 用 `Xvfb` 虚拟显示：以 root 运行且带 `apt-get` 时插件
-      启动会自动安装 `xvfb`，也可在「浏览器组件」里点「安装 Xvfb（虚拟显示）」按钮，否则请
-      `apt-get install -y xvfb` 或使用带桌面的机器。
+      有桌面的系统直接开窗口；没有显示器的 Linux / Docker 用 `Xvfb` 虚拟显示：在「浏览器组件」里点
+      「安装 Xvfb（虚拟显示）」按钮（以 root 运行且带 `apt-get` 时可用），或自行执行
+      `apt-get install -y xvfb` / 使用带桌面的机器。插件不会在启动时自动安装系统软件包。
     - 在「全局设置 → 网络与常规」可开关此功能、选择浏览器、切换无头模式、设置超时（默认 60 秒），并用「检测浏览器」确认能否启动。
       「使用的浏览器」只列出在运行 AstrBot 的机器上检测到的浏览器（附版本号）：Chrome / Edge 按 Playwright 自己查找的安装位置检测，
       Chromium 看 Playwright 的下载目录，都不启动浏览器，因此列出的就是 Playwright 能找到的。已保存但不再检测到的选项会标为「未检测到」保留。

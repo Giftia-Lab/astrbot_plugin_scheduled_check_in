@@ -367,6 +367,25 @@ def _origin(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc}"
 
 
+def display_available() -> bool:
+    """Whether DISPLAY or WAYLAND_DISPLAY names a display socket that exists."""
+    display = os.environ.get("DISPLAY", "").strip()
+    if display:
+        if display.startswith((":", "unix:")):
+            number = display.rsplit(":", 1)[-1].split(".", 1)[0]
+            # A bare ":0" is the local X socket; an abstract or TCP display
+            # cannot be checked this cheaply, so trust it.
+            return not number.isdigit() or os.path.exists(f"/tmp/.X11-unix/X{number}")
+        return True
+    wayland = os.environ.get("WAYLAND_DISPLAY", "").strip()
+    if wayland:
+        if os.path.isabs(wayland):
+            return os.path.exists(wayland)
+        runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+        return bool(runtime) and os.path.exists(os.path.join(runtime, wayland))
+    return False
+
+
 def _same_page(first: str, second: str) -> bool:
     """Whether two URLs name the same page, ignoring the query the challenge adds.
 
@@ -795,10 +814,16 @@ class BrowserSolver:
                                         max(0.1, deadline - time.monotonic()),
                                     )
                                     if failed:
-                                        self.last_turnstile_error = str(failed)
-                                        if not str(failed).startswith("400021"):
+                                        code = str(failed)
+                                        if code.startswith("400021"):
                                             # 400021 is just the other region's
-                                            # script refusing this site key.
+                                            # script refusing this site key; it
+                                            # must not mask an actionable error
+                                            # already reported by the valid one.
+                                            if not self.last_turnstile_error:
+                                                self.last_turnstile_error = code
+                                        else:
+                                            self.last_turnstile_error = code
                                             logger.warning(
                                                 "Turnstile widget reported client error %s (%s)",
                                                 failed,
@@ -844,7 +869,7 @@ class BrowserSolver:
         """
         if not sys.platform.startswith("linux"):
             return None
-        if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+        if display_available():
             return None
         if self._xvfb is None or self._xvfb.returncode is not None:
             xvfb = shutil.which("Xvfb")
@@ -873,6 +898,12 @@ class BrowserSolver:
             if process.returncode is not None:
                 self._xvfb, self._xvfb_display = None, ""
                 raise BrowserUnavailable(f"Xvfb 启动失败（退出码 {process.returncode}）")
+            if not os.path.exists(f"/tmp/.X11-unix/X{number}"):
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
+                self._xvfb, self._xvfb_display = None, ""
+                raise BrowserUnavailable("Xvfb 启动超时：显示套接字没有就绪")
             logger.info("Started Xvfb on %s for the headed Turnstile browser", display)
         env = dict(os.environ)
         env["DISPLAY"] = self._xvfb_display
@@ -896,29 +927,33 @@ class BrowserSolver:
         except Exception as exc:
             raise BrowserUnavailable(f"Playwright 启动失败：{exc}") from exc
 
-        env = await self._display_env() if not options.headless else None
-        channels = AUTO_ORDER if options.channel == CHANNEL_AUTO else (options.channel,)
-        failures = []
-        for channel in channels:
-            launch: dict[str, Any] = {
-                "channel": channel,
-                "headless": options.headless,
-                "args": [*_LAUNCH_ARGS, *(_HEADLESS_ARGS if options.headless else ())],
-                "ignore_default_args": list(_IGNORED_DEFAULT_ARGS),
-            }
-            if env is not None:
-                launch["env"] = env
-            try:
-                browser = await self._playwright.chromium.launch(**launch)
-            except Exception as exc:
-                failures.append(f"{CHANNEL_NAMES[channel]}：{str(exc).splitlines()[0][:160]}")
-                continue
-            self._browser = browser
-            self._launched_with = wanted
-            self._label = f"{CHANNEL_NAMES[channel]} {browser.version.split('.')[0]}"
-            self._user_agent = await self._headful_user_agent(browser)
-            logger.info("Launched %s for Cloudflare challenges (headless=%s)", self._label, options.headless)
-            return
+        try:
+            env = await self._display_env() if not options.headless else None
+            channels = AUTO_ORDER if options.channel == CHANNEL_AUTO else (options.channel,)
+            failures = []
+            for channel in channels:
+                launch: dict[str, Any] = {
+                    "channel": channel,
+                    "headless": options.headless,
+                    "args": [*_LAUNCH_ARGS, *(_HEADLESS_ARGS if options.headless else ())],
+                    "ignore_default_args": list(_IGNORED_DEFAULT_ARGS),
+                }
+                if env is not None:
+                    launch["env"] = env
+                try:
+                    browser = await self._playwright.chromium.launch(**launch)
+                except Exception as exc:
+                    failures.append(f"{CHANNEL_NAMES[channel]}：{str(exc).splitlines()[0][:160]}")
+                    continue
+                self._browser = browser
+                self._launched_with = wanted
+                self._label = f"{CHANNEL_NAMES[channel]} {browser.version.split('.')[0]}"
+                self._user_agent = await self._headful_user_agent(browser)
+                logger.info("Launched %s for Cloudflare challenges (headless=%s)", self._label, options.headless)
+                return
+        except Exception:
+            await self.aclose()
+            raise
         await self.aclose()
         raise BrowserUnavailable(f"无法启动浏览器（{'；'.join(failures)}）。{INSTALL_HINT}")
 

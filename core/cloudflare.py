@@ -306,10 +306,12 @@ class CloudflareContext:
         record: Recorder | None = None,
         verify: bool = True,
     ) -> tuple[str, str]:
-        """Have the headless browser get a token from a site's Turnstile widget.
+        """Have the browser get a token from a site's Turnstile widget.
 
-        Follows the same setting as challenge handling: it is the same browser
-        doing Cloudflare's verification.
+        Uses the same browser as challenge handling, but always headed:
+        Cloudflare refuses a Turnstile token from headless Chromium. On a
+        display-less Linux host the browser runs on an Xvfb virtual display.
+        Ordinary challenge handling still follows the configured headless mode.
 
         Args:
             page_url: A page of the site the widget belongs to.

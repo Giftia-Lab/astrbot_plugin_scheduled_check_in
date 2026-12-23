@@ -278,6 +278,39 @@ async def install_playwright(installer: Any, target_dir: str | None) -> str:
         return version
 
 
+async def _run_apt(apt: str, args: tuple[str, ...], env: dict[str, str], timeout: float) -> bool:
+    """Run one apt-get command, stopping the process on timeout or cancellation."""
+    process = await asyncio.create_subprocess_exec(
+        apt, *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+        env=env,
+    )
+    try:
+        output, _ = await asyncio.wait_for(process.communicate(), timeout)
+    except asyncio.TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            process.kill()
+        await process.wait()
+        logger.warning("apt-get %s timed out after %g seconds", " ".join(args), timeout)
+        return False
+    except asyncio.CancelledError:
+        with contextlib.suppress(ProcessLookupError):
+            process.kill()
+        await process.wait()
+        raise
+    if process.returncode != 0:
+        lines = (output or b"").decode("utf-8", "replace").strip().splitlines()
+        logger.warning(
+            "apt-get %s failed (exit %s): %s",
+            " ".join(args),
+            process.returncode,
+            "\n".join(lines[-8:]) or "没有输出",
+        )
+        return False
+    return True
+
+
 async def _install_xvfb() -> bool:
     """Install Xvfb on a root Linux container; whether it is available now."""
     if not sys.platform.startswith("linux") or not hasattr(os, "geteuid") or os.geteuid() != 0:
@@ -291,23 +324,21 @@ async def _install_xvfb() -> bool:
         (("update", "-qq"), 120),
         (("install", "-y", "--no-install-recommends", "xvfb"), 300),
     ):
-        process = await asyncio.create_subprocess_exec(
-            apt, *args, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, env=env
-        )
-        await asyncio.wait_for(process.wait(), timeout)
-        if process.returncode != 0:
+        if not await _run_apt(apt, args, env, timeout):
             return False
     return shutil.which("Xvfb") is not None
 
 
 def xvfb_status() -> dict[str, Any]:
     """Whether the display-less Linux setup can give the headed browser a display."""
+    from .browser import display_available
+
     linux = sys.platform.startswith("linux")
     return {
         "platform": sys.platform,
         "linux": linux,
         "available": shutil.which("Xvfb") is not None,
-        "has_display": bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")),
+        "has_display": display_available(),
         "installing": _lock.locked() and _job == "xvfb",
         "can_install": bool(
             linux and shutil.which("apt-get") and hasattr(os, "geteuid") and os.geteuid() == 0
@@ -340,23 +371,6 @@ async def install_xvfb() -> str:
     if not installed:
         raise ReinstallError("apt-get 安装 Xvfb 失败，详情见 AstrBot 日志")
     return shutil.which("Xvfb") or ""
-
-
-async def ensure_turnstile_display() -> str:
-    """Give a display-less Linux container the headed browser Turnstile needs.
-
-    Returns:
-        ``"xvfb"`` when it was installed just now; ``""`` otherwise.
-    """
-    if not sys.platform.startswith("linux"):
-        return ""
-    if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or shutil.which("Xvfb"):
-        return ""
-    try:
-        await install_xvfb()
-    except ReinstallError:
-        return ""
-    return "xvfb"
 
 
 def chromium_status() -> dict[str, Any]:

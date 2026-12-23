@@ -1,6 +1,5 @@
 """Main plugin entry point for AstrBot scheduled check-in plugin."""
 
-import asyncio
 import logging
 import os
 from collections.abc import AsyncGenerator
@@ -34,7 +33,6 @@ from .core.dependencies import (
     cleanup_leftovers,
     curl_cffi_status,
     download_chromium,
-    ensure_turnstile_display,
     install_playwright,
     install_xvfb,
     playwright_status,
@@ -131,13 +129,6 @@ class ScheduledCheckInPlugin(Star):
 
     async def initialize(self) -> None:
         """Lifecycle method called after plugin initialization."""
-        try:
-            # A display-less Linux container needs Xvfb for the headed browser
-            # a Turnstile token requires; install it here when we are root.
-            if await asyncio.wait_for(ensure_turnstile_display(), 480):
-                logger.info("Installed Xvfb for the headed Turnstile browser")
-        except Exception as exc:
-            logger.info(f"Automatic Xvfb setup skipped: {exc}")
         self.scheduler.start()
         self.task_scheduler.start()
         try:
