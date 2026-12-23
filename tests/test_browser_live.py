@@ -434,8 +434,13 @@ class LiveBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(token, "")
 
     async def test_a_callback_token_is_read_without_a_response_field(self) -> None:
-        page = ("<html><body><script>window.__turnstileState = "
-                "{token: '0xKEY.callback-token', error: ''};</script></body></html>")
+        # Keep the real template's callback wiring; replace only its widget
+        # script with one that calls the success callback. The template has no
+        # response field, so the token can only come through that callback.
+        page = browser_module._TURNSTILE_PAGE.replace(
+            '<script src="{script}" async defer></script>',
+            "<script>window.__turnstileSuccess('0xKEY.callback-token');</script>",
+        )
         with mock.patch.object(browser_module, "_TURNSTILE_PAGE", page):
             token, _ = await self.solver.turnstile_token(
                 f"{self.base}/console/personal", "0xKEY", BrowserOptions(timeout=5)

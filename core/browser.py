@@ -50,6 +50,7 @@ import logging
 import os
 import random
 import shutil
+import socket
 import sys
 import time
 from collections.abc import Iterable
@@ -367,22 +368,36 @@ def _origin(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc}"
 
 
+def _display_socket_accepts(path: str) -> bool:
+    """Whether a display server is actually listening on ``path``."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+            probe.settimeout(0.2)
+            probe.connect(path)
+        return True
+    except OSError:
+        return False
+
+
 def display_available() -> bool:
-    """Whether DISPLAY or WAYLAND_DISPLAY names a display socket that exists."""
+    """Whether DISPLAY or WAYLAND_DISPLAY names a display server that answers."""
     display = os.environ.get("DISPLAY", "").strip()
     if display:
         if display.startswith((":", "unix:")):
             number = display.rsplit(":", 1)[-1].split(".", 1)[0]
             # A bare ":0" is the local X socket; an abstract or TCP display
             # cannot be checked this cheaply, so trust it.
-            return not number.isdigit() or os.path.exists(f"/tmp/.X11-unix/X{number}")
+            return not number.isdigit() or _display_socket_accepts(f"/tmp/.X11-unix/X{number}")
         return True
     wayland = os.environ.get("WAYLAND_DISPLAY", "").strip()
     if wayland:
-        if os.path.isabs(wayland):
-            return os.path.exists(wayland)
-        runtime = os.environ.get("XDG_RUNTIME_DIR", "")
-        return bool(runtime) and os.path.exists(os.path.join(runtime, wayland))
+        path = wayland
+        if not os.path.isabs(path):
+            runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+            if not runtime:
+                return False
+            path = os.path.join(runtime, path)
+        return _display_socket_accepts(path)
     return False
 
 
@@ -714,14 +729,14 @@ class BrowserSolver:
                 solved=solved,
             )
 
-    async def turnstile_token(
+    async def turnstile_token_result(
         self,
         url: str,
         sitekey: str,
         options: BrowserOptions,
         proxy: str | None = None,
         verify: bool = True,
-    ) -> tuple[str, str]:
+    ) -> tuple[str, str, str]:
         """Have a site's own Turnstile widget issue a token.
 
         Unlike a managed challenge, a widget a site embeds (New-API puts one in
@@ -745,8 +760,10 @@ class BrowserSolver:
                 an intercepting proxy may re-sign.
 
         Returns:
-            Tuple of the token, empty when none came within ``options.timeout``,
-            and the browser that went out, e.g. "Chrome 153".
+            Tuple of the token (empty when none came within ``options.timeout``),
+            the browser that went out (e.g. "Chrome 153"), and this call's
+            widget client error code (e.g. "600010"), if any. Returned together
+            so a concurrent call cannot overwrite the error being reported.
 
         Raises:
             BrowserUnavailable: Playwright or a browser is missing.
@@ -855,7 +872,19 @@ class BrowserSolver:
                         await context.close()
             finally:
                 self._arm_idle_close()
-            return token, self._label
+            return token, self._label, self.last_turnstile_error
+
+    async def turnstile_token(
+        self,
+        url: str,
+        sitekey: str,
+        options: BrowserOptions,
+        proxy: str | None = None,
+        verify: bool = True,
+    ) -> tuple[str, str]:
+        """Backwards-compatible pair of the token and browser; see turnstile_token_result."""
+        token, label, _error = await self.turnstile_token_result(url, sitekey, options, proxy, verify)
+        return token, label
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -924,6 +953,9 @@ class BrowserSolver:
         except NotImplementedError as exc:
             # A selector event loop cannot start the driver subprocess.
             raise BrowserUnavailable("当前事件循环不支持子进程，无法启动 Playwright") from exc
+        except asyncio.CancelledError:
+            await self.aclose()
+            raise
         except Exception as exc:
             raise BrowserUnavailable(f"Playwright 启动失败：{exc}") from exc
 
@@ -951,7 +983,7 @@ class BrowserSolver:
                 self._user_agent = await self._headful_user_agent(browser)
                 logger.info("Launched %s for Cloudflare challenges (headless=%s)", self._label, options.headless)
                 return
-        except Exception:
+        except BaseException:
             await self.aclose()
             raise
         await self.aclose()

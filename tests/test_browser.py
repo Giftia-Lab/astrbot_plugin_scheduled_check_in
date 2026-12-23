@@ -713,6 +713,9 @@ class TurnstileCheckInTests(unittest.IsolatedAsyncioTestCase):
         """A site key allows the hostname of the page it is rendered on."""
         endpoint = "https://other.example.com/api/user/checkin"
         session = self._session()
+        session.routes[("GET", "https://other.example.com/api/status")] = FakeResponse(
+            200, '{"success":true,"data":{"turnstile_check":true,"turnstile_site_key":"0xOTHER"}}'
+        )
         session.routes[("POST", endpoint)] = FakeResponse(200, self.REFUSED)
         session.routes[("POST", f"{endpoint}?{TOKEN_QUERY}")] = FakeResponse(
             200, '{"success":true,"message":"签到成功"}'
@@ -721,7 +724,9 @@ class TurnstileCheckInTests(unittest.IsolatedAsyncioTestCase):
         browser = FakeBrowser()
         result = await create_adapter(site, session, None, context(browser)).check_in()
         self.assertTrue(result.success, result.message)
-        self.assertEqual(browser.widgets[0][0], "https://other.example.com/console/personal")
+        self.assertEqual(
+            browser.widgets[0], ("https://other.example.com/console/personal", "0xOTHER", "http://p:1")
+        )
 
     async def test_the_token_request_still_carries_a_proof_of_work(self) -> None:
         browser, session = FakeBrowser(), self._session()

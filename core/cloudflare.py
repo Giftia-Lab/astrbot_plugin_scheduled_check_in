@@ -349,10 +349,16 @@ class CloudflareContext:
             _host(page_url),
             options.headless,
         )
+        detail = ""
         try:
-            token, browser = await self._browser.turnstile_token(
-                page_url, sitekey, options, proxy, verify
-            )
+            result = getattr(self._browser, "turnstile_token_result", None)
+            if result is not None:
+                token, browser, detail = await result(page_url, sitekey, options, proxy, verify)
+            else:
+                token, browser = await self._browser.turnstile_token(
+                    page_url, sitekey, options, proxy, verify
+                )
+                detail = str(getattr(self._browser, "last_turnstile_error", "") or "")
         except BrowserUnavailable as exc:
             self._browser_unavailable = f"无头浏览器不可用：{exc}"
             _record(record, step, "GET", page_url, message=self._browser_unavailable)
@@ -370,7 +376,7 @@ class CloudflareContext:
             return "", message
         if not token:
             message = f"{browser} 在 {self.options.browser_timeout:g} 秒内未取得 Turnstile token"
-            detail = str(getattr(self._browser, "last_turnstile_error", "") or "").strip()
+            detail = str(detail or "").strip()
             if detail:
                 message += f"（Turnstile 控件报错 {detail}"
                 if detail.startswith(("300", "600")):

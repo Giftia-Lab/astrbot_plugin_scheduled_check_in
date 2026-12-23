@@ -1522,19 +1522,28 @@ class NewApiAdapter(BaseCheckInAdapter):
         # hostname its site key allows.
         endpoint = urlsplit(self._action_url(self.checkin, _NEW_API_CHECKIN_PATH))
         if endpoint.scheme in ("http", "https") and endpoint.netloc:
-            page_url = f"{endpoint.scheme}://{endpoint.netloc}/console/personal"
+            origin = f"{endpoint.scheme}://{endpoint.netloc}"
         else:
-            page_url = f"{self.base_url}/console/personal"
+            origin = self.base_url
+        page_url = f"{origin}/console/personal"
         if self.cloudflare is None:
             error = "无头浏览器不可用：未配置浏览器"
             self._record_step("Turnstile 无头浏览器", "GET", page_url, message=error)
             return "", f"{blame}{error}"
-        response = await self._traced_request(
-            "GET", f"{self.base_url}/api/status", self._base_headers(), "获取 Turnstile 站点密钥"
-        )
-        payload, error = self._parse_json(response)
-        data = payload.get("data") if payload is not None else None
-        sitekey = str(data.get("turnstile_site_key") or "").strip() if isinstance(data, dict) else ""
+        # The widget is rendered on the endpoint's origin; take its site key from
+        # that same station when the endpoint is a different host. Fall back to
+        # base_url for a reverse proxy that only hosts the check-in path.
+        roots = [origin] if origin == self.base_url else [origin, self.base_url]
+        sitekey, error = "", ""
+        for root in roots:
+            response = await self._traced_request(
+                "GET", f"{root}/api/status", self._base_headers(), "获取 Turnstile 站点密钥"
+            )
+            payload, error = self._parse_json(response)
+            data = payload.get("data") if payload is not None else None
+            sitekey = str(data.get("turnstile_site_key") or "").strip() if isinstance(data, dict) else ""
+            if sitekey:
+                break
         if not sitekey:
             return "", f"{blame}{error or '站点 /api/status 未提供 turnstile_site_key'}"
         token, error = await self.cloudflare.turnstile_token(

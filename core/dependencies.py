@@ -39,6 +39,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -285,18 +286,28 @@ async def _run_apt(apt: str, args: tuple[str, ...], env: dict[str, str], timeout
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
         env=env,
+        start_new_session=True,
     )
+
+    def kill_tree() -> None:
+        # apt-get spawns dpkg; killing only apt-get would leave its helper
+        # running and holding the package-manager lock.
+        if hasattr(os, "killpg"):
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(process.pid, signal.SIGKILL)
+                return
+        with contextlib.suppress(ProcessLookupError, OSError):
+            process.kill()
+
     try:
         output, _ = await asyncio.wait_for(process.communicate(), timeout)
     except asyncio.TimeoutError:
-        with contextlib.suppress(ProcessLookupError):
-            process.kill()
+        kill_tree()
         await process.wait()
         logger.warning("apt-get %s timed out after %g seconds", " ".join(args), timeout)
         return False
     except asyncio.CancelledError:
-        with contextlib.suppress(ProcessLookupError):
-            process.kill()
+        kill_tree()
         await process.wait()
         raise
     if process.returncode != 0:
