@@ -433,6 +433,27 @@ class LiveBrowserTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(token, "")
 
+    async def test_a_callback_token_is_read_without_a_response_field(self) -> None:
+        page = ("<html><body><script>window.__turnstileState = "
+                "{token: '0xKEY.callback-token', error: ''};</script></body></html>")
+        with mock.patch.object(browser_module, "_TURNSTILE_PAGE", page):
+            token, _ = await self.solver.turnstile_token(
+                f"{self.base}/console/personal", "0xKEY", BrowserOptions(timeout=5)
+            )
+        self.assertEqual(token, "0xKEY.callback-token")
+
+    async def test_a_refused_region_leaves_the_other_widget_to_issue(self) -> None:
+        page = """<html><body><script>
+window.__turnstileState = {token: '', error: '{script}' === 'refused' ? '400021' : ''};
+if ('{script}' === 'other') window.__turnstileState.token = '0xKEY.other-region';
+</script></body></html>"""
+        with mock.patch.object(browser_module, "_TURNSTILE_SCRIPTS", ("refused", "other")), \
+                mock.patch.object(browser_module, "_TURNSTILE_PAGE", page):
+            token, _ = await self.solver.turnstile_token(
+                f"{self.base}/console/personal", "0xKEY", BrowserOptions(timeout=5)
+            )
+        self.assertEqual(token, "0xKEY.other-region")
+
     async def test_a_browser_command_that_stalls_ends_with_the_timeout(self) -> None:
         async def never(page: object) -> bool:
             await asyncio.Event().wait()

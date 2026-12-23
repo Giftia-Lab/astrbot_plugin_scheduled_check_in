@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from curl_cffi.requests import AsyncSession
 
@@ -1517,8 +1517,14 @@ class NewApiAdapter(BaseCheckInAdapter):
             without blaming the credential.
         """
         blame = "站点签到要求 Turnstile 验证，并非凭据失效；"
-        # The page the station's own widget is on.
-        page_url = f"{self.base_url}/console/personal"
+        # The page the station's own widget is on: same origin as the endpoint
+        # the token will be sent to, since a widget only issues tokens for the
+        # hostname its site key allows.
+        endpoint = urlsplit(self._action_url(self.checkin, _NEW_API_CHECKIN_PATH))
+        if endpoint.scheme in ("http", "https") and endpoint.netloc:
+            page_url = f"{endpoint.scheme}://{endpoint.netloc}/console/personal"
+        else:
+            page_url = f"{self.base_url}/console/personal"
         if self.cloudflare is None:
             error = "无头浏览器不可用：未配置浏览器"
             self._record_step("Turnstile 无头浏览器", "GET", page_url, message=error)
@@ -1569,22 +1575,37 @@ class NewApiAdapter(BaseCheckInAdapter):
                 method, url, auth, self.checkin, POW_PURPOSE_CHECKIN, "签到"
             )
             refusal, _ = self._parse_json(response)
+            message = str((refusal or {}).get("message") or (refusal or {}).get("msg") or "")
+            if refusal is None and not response.cloudflare and not response.pow_failure:
+                # A station whose Turnstile refusal comes with an error status
+                # (or a non-JSON body) still names Turnstile in its text.
+                if "turnstile" in str(response.text or "").lower():
+                    message = str(response.text or "")
             if (
                 auth.ok
-                and refusal is not None
-                and refusal.get("success") is not True
-                and "turnstile" in str(refusal.get("message") or "").lower()
+                and not response.cloudflare
+                and not response.pow_failure
+                and (refusal is None or refusal.get("success") is not True)
+                and "turnstile" in message.lower()
             ):
                 token, error = await self._turnstile_token()
                 if error:
                     return False, error, False
-                query = urlencode({"turnstile": token})
-                self._url_secrets.update((token, query.partition("=")[2]))
-                # Into the query proper: after a fragment it would never be sent.
+                encoded = urlencode({"turnstile": token}).partition("=")[2]
+                self._url_secrets.update((token, encoded))
+                # Replace any turnstile value already on the configured URL: the
+                # station reads one, and a stale earlier one would win. Into
+                # the query proper too — after a fragment it is never sent.
                 parts = urlsplit(url)
+                params = [
+                    pair
+                    for pair in parse_qsl(parts.query, keep_blank_values=True)
+                    if pair[0].lower() != "turnstile"
+                ]
+                params.append(("turnstile", token))
                 response, auth = await self._request_with_pow(
                     method,
-                    urlunsplit(parts._replace(query=f"{parts.query}&{query}" if parts.query else query)),
+                    urlunsplit(parts._replace(query=urlencode(params))),
                     auth,
                     self.checkin,
                     POW_PURPOSE_CHECKIN,

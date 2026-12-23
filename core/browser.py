@@ -49,6 +49,8 @@ import json
 import logging
 import os
 import random
+import shutil
+import sys
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -97,7 +99,26 @@ _LAUNCH_ARGS = ("--disable-blink-features=AutomationControlled",)
 # viewport. A window sized by itself (contexts get no viewport) over a desktop
 # screen with a taskbar, scrollbars left on, has a real window's proportions.
 _HEADLESS_ARGS = ("--window-size=1536,864", "--screen-info={0,0 1920x1080 workAreaBottom=48}")
-_IGNORED_DEFAULT_ARGS = ("--enable-automation", "--hide-scrollbars")
+# Chromium switches Playwright adds that automation detectors look at (the
+# stealth Playwright fork Patchright strips the same set). --enable-unsafe-
+# swiftshader is kept on purpose: without it a GPU-less container has no WebGL
+# at all, which Cloudflare also rejects; its renderer is masked by
+# _TURNSTILE_INIT_SCRIPT instead.
+_IGNORED_DEFAULT_ARGS = (
+    "--enable-automation",
+    "--hide-scrollbars",
+    "--disable-popup-blocking",
+    "--disable-component-update",
+    "--disable-default-apps",
+    "--disable-extensions",
+    "--disable-client-side-phishing-detection",
+    "--disable-component-extensions-with-background-pages",
+    "--allow-pre-commit-input",
+    "--disable-ipc-flooding-protection",
+    "--metrics-recording-only",
+    "--unsafely-disable-devtools-self-xss-warnings",
+    "--disable-back-forward-cache",
+)
 
 # How often a challenge page is looked over for a checkbox to tick, and how
 # long a tick is given to take before the next one.
@@ -109,7 +130,13 @@ _PRESS_RETRY_SECONDS = 6.0
 # than once per request; every other cookie stays with the request it came in.
 _CLOUDFLARE_COOKIES = ("cf_clearance", "__cf_bm", "_cfuvid")
 # Hosts the challenge itself runs on, which a navigation may visit freely.
-_CHALLENGE_HOST_SUFFIXES = ("challenges.cloudflare.com",)
+# Turnstile widgets have a region fixed when they are created: the global one
+# is served from challenges.cloudflare.com, and a Mainland China widget from
+# challenges.cloudflare-cn.com (the two are not interchangeable).
+_CHALLENGE_HOST_SUFFIXES = (
+    "challenges.cloudflare.com",
+    "challenges.cloudflare-cn.com",
+)
 
 # Headers fetch() may not set; the browser supplies its own. Cookie goes into
 # the cookie jar instead, and Referer into fetch's referrer option.
@@ -137,12 +164,68 @@ async ({url, method, headers, body, referrer}) => {
 
 # A page holding nothing but a site's Turnstile widget, answered in place of
 # the site's own. The empty icon keeps the browser from asking the site for one.
+# A widget's region is not part of its site key and cannot be read from the
+# station, so the page is offered once per region and the first token wins.
+_TURNSTILE_SCRIPTS = (
+    "https://challenges.cloudflare.com/turnstile/v0/api.js",
+    "https://challenges.cloudflare-cn.com/turnstile/v0/api.js",
+)
 _TURNSTILE_PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>Turnstile</title>
 <link rel="icon" href="data:,">
-<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script></head>
-<body><div class="cf-turnstile" data-sitekey="{sitekey}"></div></body></html>"""
-# The widget writes its token into a hidden input beside itself.
-_TURNSTILE_TOKEN_SCRIPT = "() => (document.querySelector('[name=\"cf-turnstile-response\"]') || {}).value || ''"
+<script>
+window.__turnstileState = {token: "", error: ""};
+window.__turnstileSuccess = function (token) { window.__turnstileState.token = token || ""; };
+window.__turnstileError = function (code) { window.__turnstileState.error = String(code || "error"); };
+</script>
+<script src="{script}" async defer></script></head>
+<body><form><div class="cf-turnstile" data-sitekey="{sitekey}" data-callback="__turnstileSuccess"
+ data-error-callback="__turnstileError"></div></form></body></html>"""
+# The widget writes its token into a hidden input (when it creates one), calls
+# the success callback, and keeps it for turnstile.getResponse(); read all three.
+_TURNSTILE_TOKEN_SCRIPT = """() => {
+  const state = window.__turnstileState || {};
+  if (state.token) return state.token;
+  try { const t = window.turnstile && window.turnstile.getResponse(); if (t) return t; } catch (e) {}
+  return (document.querySelector('[name="cf-turnstile-response"]') || {}).value || '';
+}"""
+# A widget whose region's script does not match the site key reports a client
+# error (400021 for the China script on a global key) instead of a token.
+_TURNSTILE_ERROR_SCRIPT = "() => (window.__turnstileState || {}).error || ''"
+# Two hooks that let stock Playwright pass Turnstile's environment check:
+# - Playwright enables the CDP Runtime domain on every page it controls, and
+#   Cloudflare probes that leak: with Runtime.enable on, logging an object with
+#   a "stack" getter runs the getter. The console methods become proxies that
+#   do not call the native function, so the probe no longer fires.
+# - A GPU-less container (Docker) has no hardware WebGL; SwiftShader's renderer
+#   string is itself a bot signal. The vendor/renderer getters are wrapped to
+#   report a normal hardware GPU instead (toString stays native via Proxy).
+_TURNSTILE_INIT_SCRIPT = """(() => {
+  const names = ['log','info','warn','error','debug','dir','dirxml','table','trace',
+    'group','groupCollapsed','groupEnd','assert','count','countReset','time','timeLog',
+    'timeEnd','profile','profileEnd','clear'];
+  for (const name of names) {
+    try {
+      const original = console[name];
+      if (typeof original === 'function')
+        console[name] = new Proxy(original, {apply: () => undefined});
+    } catch (e) {}
+  }
+  const VENDOR = 'Google Inc. (AMD)';
+  const RENDERER = 'ANGLE (Microsoft Corporation, D3D12 (AMD Radeon(TM) 610M), OpenGL 4.2)';
+  const patch = (proto) => {
+    try {
+      const orig = proto.getParameter;
+      const wrapped = new Proxy(orig, { apply(target, thisArg, args) {
+        if (args[0] === 37445) return VENDOR;
+        if (args[0] === 37446) return RENDERER;
+        return Reflect.apply(target, thisArg, args);
+      }});
+      Object.defineProperty(proto, 'getParameter', {value: wrapped, writable: true, configurable: true});
+    } catch (e) {}
+  };
+  patch(WebGLRenderingContext.prototype);
+  if (typeof WebGL2RenderingContext !== 'undefined') patch(WebGL2RenderingContext.prototype);
+})();"""
 
 
 class BrowserUnavailable(RuntimeError):
@@ -524,6 +607,13 @@ class BrowserSolver:
         self._label = ""
         self._user_agent = ""
         self._idle_task: asyncio.Task | None = None
+        # A virtual X display started for a headed browser on a display-less
+        # Linux host; see _display_env().
+        self._xvfb: Any = None
+        self._xvfb_display = ""
+        # Why the last Turnstile widget refused to issue a token, as the
+        # widget's client-side error code (e.g. 600010); "" when it did not.
+        self.last_turnstile_error = ""
 
     async def aclose(self) -> None:
         """Close the browser and the Playwright driver, if running."""
@@ -539,6 +629,16 @@ class BrowserSolver:
         if playwright is not None:
             with contextlib.suppress(Exception):
                 await playwright.stop()
+        xvfb, self._xvfb = self._xvfb, None
+        self._xvfb_display = ""
+        if xvfb is not None:
+            with contextlib.suppress(Exception):
+                xvfb.terminate()
+            try:
+                await asyncio.wait_for(xvfb.wait(), 3)
+            except Exception:
+                with contextlib.suppress(Exception):
+                    xvfb.kill()
 
     async def check(self, options: BrowserOptions) -> str:
         """Launch the browser if needed and name it; raises BrowserUnavailable."""
@@ -612,6 +712,11 @@ class BrowserSolver:
         here with a page holding only the widget and the site is never
         contacted. A checkbox the widget asks for is ticked.
 
+        A widget's region (global or Mainland China) is fixed at creation and
+        is not readable from its site key, so the widget is offered once with
+        each region's script, side by side; the first token either issues is
+        used.
+
         Args:
             url: A page of the site the widget belongs to.
             sitekey: The widget's public site key.
@@ -629,6 +734,8 @@ class BrowserSolver:
             Exception: Anything else the browser raised; the caller reports it.
         """
         async with self._lock:
+            deadline = time.monotonic() + options.timeout
+            self.last_turnstile_error = ""
             await self._ensure(options)
             try:
                 context = await self._browser.new_context(
@@ -637,29 +744,87 @@ class BrowserSolver:
                     proxy=_proxy_settings(proxy),
                     ignore_https_errors=not verify,
                 )
+                await context.add_init_script(_TURNSTILE_INIT_SCRIPT)
                 try:
-                    page = await context.new_page()
-                    body = _TURNSTILE_PAGE.replace("{sitekey}", html.escape(sitekey, quote=True))
-                    await page.route(
-                        lambda requested: _same_page(requested, url),
-                        lambda route: route.fulfill(status=200, content_type="text/html; charset=utf-8", body=body),
-                    )
-                    deadline = time.monotonic() + options.timeout
-                    await page.goto(url, wait_until="commit", timeout=options.timeout * 1000)
-                    token, next_look = "", 0.0
-                    # A page that stopped answering must not hold the browser,
-                    # and every request queued behind it, past the deadline.
-                    with contextlib.suppress(asyncio.TimeoutError):
-                        while not token and time.monotonic() < deadline:
-                            await asyncio.sleep(_POLL_SECONDS)
-                            token = str(await asyncio.wait_for(
-                                page.evaluate(_TURNSTILE_TOKEN_SCRIPT), max(0.1, deadline - time.monotonic())
-                            ) or "")
-                            if not token and time.monotonic() >= next_look:
-                                pressed = await asyncio.wait_for(
-                                    _press_checkbox(page), max(0.1, deadline - time.monotonic())
-                                )
-                                next_look = time.monotonic() + (_PRESS_RETRY_SECONDS if pressed else _LOOK_SECONDS)
+                    key = html.escape(sitekey, quote=True)
+                    if "{script}" in _TURNSTILE_PAGE:
+                        bodies = [
+                            _TURNSTILE_PAGE.replace("{sitekey}", key).replace("{script}", script)
+                            for script in _TURNSTILE_SCRIPTS
+                        ]
+                    else:
+                        # A plain stand-in page (tests) has one fixed script.
+                        bodies = [_TURNSTILE_PAGE.replace("{sitekey}", key)]
+                    pages: list[Any] = []
+
+                    def fulfill(body_text: str) -> Any:
+                        return lambda route: route.fulfill(
+                            status=200, content_type="text/html; charset=utf-8", body=body_text
+                        )
+
+                    try:
+                        for body in bodies:
+                            page = await context.new_page()
+                            pages.append(page)
+                            await page.route(
+                                lambda requested: _same_page(requested, url),
+                                fulfill(body),
+                            )
+                            await page.goto(
+                                url,
+                                wait_until="commit",
+                                timeout=max(1.0, deadline - time.monotonic()) * 1000,
+                            )
+                        token, next_look = "", 0.0
+                        # A page that stopped answering must not hold the browser,
+                        # and every request queued behind it, past the deadline.
+                        with contextlib.suppress(asyncio.TimeoutError):
+                            while not token and time.monotonic() < deadline:
+                                await asyncio.sleep(_POLL_SECONDS)
+                                for page in list(pages):
+                                    value = await asyncio.wait_for(
+                                        page.evaluate(_TURNSTILE_TOKEN_SCRIPT),
+                                        max(0.1, deadline - time.monotonic()),
+                                    )
+                                    if value:
+                                        token = str(value)
+                                        self.last_turnstile_error = ""
+                                        break
+                                    failed = await asyncio.wait_for(
+                                        page.evaluate(_TURNSTILE_ERROR_SCRIPT),
+                                        max(0.1, deadline - time.monotonic()),
+                                    )
+                                    if failed:
+                                        self.last_turnstile_error = str(failed)
+                                        if not str(failed).startswith("400021"):
+                                            # 400021 is just the other region's
+                                            # script refusing this site key.
+                                            logger.warning(
+                                                "Turnstile widget reported client error %s (%s)",
+                                                failed,
+                                                page.url,
+                                            )
+                                        pages.remove(page)
+                                        with contextlib.suppress(Exception):
+                                            await page.close()
+                                if not pages:
+                                    break
+                                if not token and time.monotonic() >= next_look:
+                                    pressed = False
+                                    for page in pages:
+                                        if await asyncio.wait_for(
+                                            _press_checkbox(page),
+                                            max(0.1, deadline - time.monotonic()),
+                                        ):
+                                            pressed = True
+                                            break
+                                    next_look = time.monotonic() + (
+                                        _PRESS_RETRY_SECONDS if pressed else _LOOK_SECONDS
+                                    )
+                    finally:
+                        for page in pages:
+                            with contextlib.suppress(Exception):
+                                await page.close()
                 finally:
                     with contextlib.suppress(Exception):
                         await context.close()
@@ -670,12 +835,55 @@ class BrowserSolver:
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
+    async def _display_env(self) -> dict[str, str] | None:
+        """Environment for a headed browser, adding a virtual display if needed.
+
+        Windows and macOS have a desktop to open a window on. Linux servers
+        often have no DISPLAY at all; a virtual X display (Xvfb, when installed)
+        then serves the headed browser Cloudflare requires for a Turnstile token.
+        """
+        if not sys.platform.startswith("linux"):
+            return None
+        if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+            return None
+        if self._xvfb is None or self._xvfb.returncode is not None:
+            xvfb = shutil.which("Xvfb")
+            if not xvfb:
+                raise BrowserUnavailable(
+                    "有头浏览器需要显示环境（DISPLAY / WAYLAND_DISPLAY），当前没有；"
+                    "请安装 Xvfb（例如 apt-get install -y xvfb）后重试，或在有桌面的机器上运行 AstrBot"
+                )
+            number = next(
+                (n for n in range(90, 190) if not os.path.exists(f"/tmp/.X11-unix/X{n}")),
+                None,
+            )
+            if number is None:
+                raise BrowserUnavailable("找不到空闲的 X 显示编号来启动 Xvfb")
+            display = f":{number}"
+            process = await asyncio.create_subprocess_exec(
+                xvfb, display, "-screen", "0", "1920x1080x24", "-nolisten", "tcp",
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            self._xvfb, self._xvfb_display = process, display
+            for _ in range(50):
+                if process.returncode is not None or os.path.exists(f"/tmp/.X11-unix/X{number}"):
+                    break
+                await asyncio.sleep(0.1)
+            if process.returncode is not None:
+                self._xvfb, self._xvfb_display = None, ""
+                raise BrowserUnavailable(f"Xvfb 启动失败（退出码 {process.returncode}）")
+            logger.info("Started Xvfb on %s for the headed Turnstile browser", display)
+        env = dict(os.environ)
+        env["DISPLAY"] = self._xvfb_display
+        return env
+
     async def _ensure(self, options: BrowserOptions) -> None:
+        entry = load_playwright()
         wanted = (options.headless, options.channel)
         if self._browser is not None and self._launched_with == wanted and self._browser.is_connected():
             return
         await self.aclose()
-        entry = load_playwright()
         if entry is None:
             if _import_error:
                 raise BrowserUnavailable(f"Playwright 无法加载：{_import_error}（重启 AstrBot 后再试）")
@@ -688,16 +896,20 @@ class BrowserSolver:
         except Exception as exc:
             raise BrowserUnavailable(f"Playwright 启动失败：{exc}") from exc
 
+        env = await self._display_env() if not options.headless else None
         channels = AUTO_ORDER if options.channel == CHANNEL_AUTO else (options.channel,)
         failures = []
         for channel in channels:
+            launch: dict[str, Any] = {
+                "channel": channel,
+                "headless": options.headless,
+                "args": [*_LAUNCH_ARGS, *(_HEADLESS_ARGS if options.headless else ())],
+                "ignore_default_args": list(_IGNORED_DEFAULT_ARGS),
+            }
+            if env is not None:
+                launch["env"] = env
             try:
-                browser = await self._playwright.chromium.launch(
-                    channel=channel,
-                    headless=options.headless,
-                    args=[*_LAUNCH_ARGS, *(_HEADLESS_ARGS if options.headless else ())],
-                    ignore_default_args=list(_IGNORED_DEFAULT_ARGS),
-                )
+                browser = await self._playwright.chromium.launch(**launch)
             except Exception as exc:
                 failures.append(f"{CHANNEL_NAMES[channel]}：{str(exc).splitlines()[0][:160]}")
                 continue

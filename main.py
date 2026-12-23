@@ -1,5 +1,6 @@
 """Main plugin entry point for AstrBot scheduled check-in plugin."""
 
+import asyncio
 import logging
 import os
 from collections.abc import AsyncGenerator
@@ -33,10 +34,13 @@ from .core.dependencies import (
     cleanup_leftovers,
     curl_cffi_status,
     download_chromium,
+    ensure_turnstile_display,
     install_playwright,
+    install_xvfb,
     playwright_status,
     reinstall_curl_cffi,
     reinstall_running,
+    xvfb_status,
 )
 from .core.http_client import (
     RequestOptions,
@@ -127,6 +131,13 @@ class ScheduledCheckInPlugin(Star):
 
     async def initialize(self) -> None:
         """Lifecycle method called after plugin initialization."""
+        try:
+            # A display-less Linux container needs Xvfb for the headed browser
+            # a Turnstile token requires; install it here when we are root.
+            if await asyncio.wait_for(ensure_turnstile_display(), 480):
+                logger.info("Installed Xvfb for the headed Turnstile browser")
+        except Exception as exc:
+            logger.info(f"Automatic Xvfb setup skipped: {exc}")
         self.scheduler.start()
         self.task_scheduler.start()
         try:
@@ -368,6 +379,7 @@ class ScheduledCheckInPlugin(Star):
             ("/api/dependencies/playwright", self.api_get_playwright_status, ["GET"], "获取 Playwright 状态"),
             ("/api/dependencies/playwright/install", self.api_install_playwright, ["POST"], "安装 Playwright"),
             ("/api/dependencies/playwright/chromium", self.api_download_chromium, ["POST"], "下载 Chromium"),
+            ("/api/dependencies/xvfb/install", self.api_install_xvfb, ["POST"], "安装 Xvfb"),
             ("/api/vault", self.api_get_vault, ["GET"], "获取加密状态"),
             ("/api/vault/enable", self.api_enable_vault, ["POST"], "启用配置加密"),
             ("/api/vault/unlock", self.api_unlock_vault, ["POST"], "输入密钥解锁配置"),
@@ -899,6 +911,7 @@ class ScheduledCheckInPlugin(Star):
         settings["cf_browser_channels"] = list(BROWSER_CHANNELS)
         settings["cf_browser_installed"] = playwright_installed()
         settings["playwright"] = self._playwright_status()
+        settings["xvfb"] = xvfb_status()
         settings["curl_cffi"] = {**curl_cffi_status(), "reinstalling": reinstall_running()}
         settings["vault"] = self.db.vault_status()
         return json_response(settings)
@@ -1054,6 +1067,25 @@ class ScheduledCheckInPlugin(Star):
             "status": "ok",
             "playwright": self._playwright_status(),
             "message": f"已下载 Chromium {version}",
+        })
+
+    async def api_install_xvfb(self) -> Any:
+        """Web API: Install Xvfb, the virtual display a headed browser needs on Linux.
+
+        Returns:
+            JSON response with Xvfb's new state.
+        """
+        try:
+            executable = await install_xvfb()
+        except ReinstallError as exc:
+            return error_response(str(exc))
+        except Exception as exc:
+            logger.warning(f"Xvfb install failed: {exc}", exc_info=True)
+            return error_response(f"安装 Xvfb 失败：{exc}（完整输出见 AstrBot 日志）")
+        return json_response({
+            "status": "ok",
+            "xvfb": xvfb_status(),
+            "message": f"已安装 Xvfb（{executable}），现在可以取 Turnstile token",
         })
 
     async def api_save_custom_target_time(self) -> Any:

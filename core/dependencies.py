@@ -278,6 +278,87 @@ async def install_playwright(installer: Any, target_dir: str | None) -> str:
         return version
 
 
+async def _install_xvfb() -> bool:
+    """Install Xvfb on a root Linux container; whether it is available now."""
+    if not sys.platform.startswith("linux") or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return False
+    apt = shutil.which("apt-get")
+    if not apt:
+        return False
+    env = dict(os.environ)
+    env["DEBIAN_FRONTEND"] = "noninteractive"
+    for args, timeout in (
+        (("update", "-qq"), 120),
+        (("install", "-y", "--no-install-recommends", "xvfb"), 300),
+    ):
+        process = await asyncio.create_subprocess_exec(
+            apt, *args, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, env=env
+        )
+        await asyncio.wait_for(process.wait(), timeout)
+        if process.returncode != 0:
+            return False
+    return shutil.which("Xvfb") is not None
+
+
+def xvfb_status() -> dict[str, Any]:
+    """Whether the display-less Linux setup can give the headed browser a display."""
+    linux = sys.platform.startswith("linux")
+    return {
+        "platform": sys.platform,
+        "linux": linux,
+        "available": shutil.which("Xvfb") is not None,
+        "has_display": bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")),
+        "installing": _lock.locked() and _job == "xvfb",
+        "can_install": bool(
+            linux and shutil.which("apt-get") and hasattr(os, "geteuid") and os.geteuid() == 0
+        ),
+    }
+
+
+async def install_xvfb() -> str:
+    """Install Xvfb with the system package manager (apt-get, as root on Linux).
+
+    Returns:
+        The Xvfb executable now on PATH.
+
+    Raises:
+        ReinstallError: Not Linux, no apt-get, not root, or apt-get failed.
+    """
+    if not sys.platform.startswith("linux"):
+        raise ReinstallError("Xvfb 只在 Linux 上需要")
+    if shutil.which("Xvfb"):
+        return shutil.which("Xvfb") or ""
+    if not shutil.which("apt-get"):
+        raise ReinstallError("未找到 apt-get，无法自动安装 Xvfb：请在镜像里使用系统包管理器安装 xvfb")
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        raise ReinstallError(
+            "需要 root 权限才能用 apt-get 安装 Xvfb：请让容器以 root 运行，或在镜像里执行 "
+            "apt-get install -y xvfb 后重建"
+        )
+    async with _pip_job("xvfb"):
+        installed = await _install_xvfb()
+    if not installed:
+        raise ReinstallError("apt-get 安装 Xvfb 失败，详情见 AstrBot 日志")
+    return shutil.which("Xvfb") or ""
+
+
+async def ensure_turnstile_display() -> str:
+    """Give a display-less Linux container the headed browser Turnstile needs.
+
+    Returns:
+        ``"xvfb"`` when it was installed just now; ``""`` otherwise.
+    """
+    if not sys.platform.startswith("linux"):
+        return ""
+    if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or shutil.which("Xvfb"):
+        return ""
+    try:
+        await install_xvfb()
+    except ReinstallError:
+        return ""
+    return "xvfb"
+
+
 def chromium_status() -> dict[str, Any]:
     """Whether the Chromium build the installed Playwright drives is downloaded.
 

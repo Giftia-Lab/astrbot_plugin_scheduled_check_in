@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -336,9 +336,20 @@ class CloudflareContext:
             _record(record, step, "GET", page_url, message=unavailable)
             return "", unavailable
         started = time.monotonic()
+        options = self.options.browser
+        if options.headless:
+            # Cloudflare refuses a Turnstile token from the headless Chromium
+            # environment (client error 600010). Headed passes once Playwright's
+            # automation switches are stripped (core.browser._IGNORED_DEFAULT_ARGS).
+            options = replace(options, headless=False)
+        logger.info(
+            "Turnstile token on %s (headless=%s)",
+            _host(page_url),
+            options.headless,
+        )
         try:
             token, browser = await self._browser.turnstile_token(
-                page_url, sitekey, self.options.browser, proxy, verify
+                page_url, sitekey, options, proxy, verify
             )
         except BrowserUnavailable as exc:
             self._browser_unavailable = f"无头浏览器不可用：{exc}"
@@ -357,6 +368,12 @@ class CloudflareContext:
             return "", message
         if not token:
             message = f"{browser} 在 {self.options.browser_timeout:g} 秒内未取得 Turnstile token"
+            detail = str(getattr(self._browser, "last_turnstile_error", "") or "").strip()
+            if detail:
+                message += f"（Turnstile 控件报错 {detail}"
+                if detail.startswith(("300", "600")):
+                    message += "，Cloudflare 判定当前浏览器环境异常，可改用 Chrome/Edge 或有头模式"
+                message += "）"
             _record(record, step, "GET", page_url, message=message)
             return "", message
         took = time.monotonic() - started
