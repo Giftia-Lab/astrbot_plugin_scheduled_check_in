@@ -22,6 +22,7 @@ from core.browser import (
     BrowserSolver,
     BrowserUnavailable,
     _cookie_specs,
+    _is_challenge_host,
     _proxy_settings,
     _same_page,
     _site_cookies,
@@ -64,6 +65,8 @@ class FakeBrowser:
         self.widgets: list[tuple[str, str, str | None]] = []
         # Whether each of those was to check TLS certificates.
         self.verified: list[bool] = []
+        self.token_options: list[BrowserOptions] = []
+        self.last_turnstile_error = ""
 
     async def request(self, request: BrowserRequest, options: BrowserOptions, clearance: Any = ()) -> BrowserOutcome:
         self.calls.append((request, options, list(clearance)))
@@ -77,9 +80,16 @@ class FakeBrowser:
     ) -> tuple[str, str]:
         self.widgets.append((url, sitekey, proxy))
         self.verified.append(verify)
+        self.token_options.append(options)
         if isinstance(self.token, Exception):
             raise self.token
         return self.token, "Chrome 153"
+
+    async def turnstile_token_result(
+        self, url: str, sitekey: str, options: BrowserOptions, proxy: str | None = None, verify: bool = True
+    ) -> tuple[str, str, str]:
+        token, label = await self.turnstile_token(url, sitekey, options, proxy, verify)
+        return token, label, self.last_turnstile_error
 
 
 def context(browser: Any, **options: Any) -> CloudflareContext:
@@ -116,6 +126,12 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(_zone("a.b.example.co.uk"), "example.co.uk")
         self.assertEqual(_zone("api.example.com.cn"), "example.com.cn")
         self.assertEqual(_zone("127.0.0.1"), "127.0.0.1")
+
+    def test_the_china_turnstile_host_counts_as_a_challenge_host(self) -> None:
+        self.assertTrue(_is_challenge_host("challenges.cloudflare.com"))
+        self.assertTrue(_is_challenge_host("hagen.challenges.cloudflare.com"))
+        self.assertTrue(_is_challenge_host("challenges.cloudflare-cn.com"))
+        self.assertFalse(_is_challenge_host("challenges.cloudflare.com.evil.test"))
 
     def test_provider_cookies_go_on_the_host_and_its_domain_host_only(self) -> None:
         specs = _cookie_specs(AUTHORIZE, [("_t", "a"), ("__Host-x", "b"), ("cf_clearance", "c")], zone_wide=True)
@@ -536,14 +552,16 @@ class TurnstileCheckInTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.success, result.message)
         self.assertEqual(result.message, "签到成功")
         self.assertEqual(browser.widgets, [(f"{BASE}/console/personal", "0xKEY", "http://p:1")])
+        self.assertEqual([options.headless for options in browser.token_options], [False])
         self.assertEqual(
             [call["url"] for call in session.calls if "/checkin" in call["url"]],
             [self.CHECKIN, f"{self.CHECKIN}?{TOKEN_QUERY}"],
         )
         steps = [attempt["step"] for attempt in result.attempts]
         self.assertEqual(steps[1:5], [
-            "签到", "获取 Turnstile 站点密钥", "Turnstile 无头浏览器", "签到（携带 Turnstile token）",
+            "签到", "获取 Turnstile 站点密钥", "Turnstile 浏览器", "签到（携带 Turnstile token）",
         ])
+        self.assertFalse(next(a for a in result.attempts if a["step"] == "签到")["success"])
         self._assert_token_is_nowhere(result)
 
     def _assert_token_is_nowhere(self, result: Any) -> None:
@@ -617,12 +635,12 @@ class TurnstileCheckInTests(unittest.IsolatedAsyncioTestCase):
         missing.token = BrowserUnavailable("未安装 Playwright")
         cases = [
             (context(FakeBrowser()), no_key, "未提供 turnstile_site_key", False),
-            (context(FakeBrowser(), browser_fallback=False), None, "无头浏览器验证已在全局设置中关闭", True),
-            (context(None), None, "无头浏览器不可用：未配置浏览器", True),
-            (None, None, "无头浏览器不可用：未配置浏览器", True),
+            (context(FakeBrowser(), browser_fallback=False), None, "浏览器验证已在全局设置中关闭", True),
+            (context(None), None, "浏览器不可用：未配置浏览器", True),
+            (None, None, "浏览器不可用：未配置浏览器", True),
             (context(timed_out, browser_timeout=30), None, "Chrome 153 在 30 秒内未取得 Turnstile token", True),
-            (context(crashed), None, "无头浏览器请求异常：net::ERR_TIMED_OUT", True),
-            (context(missing), None, "无头浏览器不可用：未安装 Playwright", True),
+            (context(crashed), None, "浏览器请求异常：net::ERR_TIMED_OUT", True),
+            (context(missing), None, "浏览器不可用：未安装 Playwright", True),
         ]
         for cloudflare, status, expected, traced in cases:
             with self.subTest(expected=expected):
@@ -637,8 +655,19 @@ class TurnstileCheckInTests(unittest.IsolatedAsyncioTestCase):
                     [call["url"] for call in session.calls if "/checkin" in call["url"]], [self.CHECKIN]
                 )
                 # The browser's own step says why, wherever it got that far.
-                browser_steps = [a for a in result.attempts if a["step"] == "Turnstile 无头浏览器"]
+                browser_steps = [a for a in result.attempts if a["step"] == "Turnstile 浏览器"]
                 self.assertEqual([a["message"] for a in browser_steps], [expected] if traced else [])
+
+    async def test_a_widget_client_error_is_named_in_the_reason(self) -> None:
+        """Cloudflare rejecting the browser itself (e.g. 600010) is the cause."""
+        browser = FakeBrowser()
+        browser.token = ""
+        browser.last_turnstile_error = "600010"
+        result = await create_adapter(self._site(), self._session(), None, context(browser)).check_in()
+        self.assertFalse(result.success)
+        self.assertFalse(result.expired)
+        self.assertIn("Turnstile 控件报错 600010", result.message)
+        self.assertIn("Cloudflare 判定当前浏览器环境异常", result.message)
 
     async def test_a_browser_found_missing_is_traced_on_every_later_site(self) -> None:
         missing = FakeBrowser()
@@ -647,10 +676,21 @@ class TurnstileCheckInTests(unittest.IsolatedAsyncioTestCase):
         for _ in range(2):
             result = await create_adapter(self._site(), self._session(), None, cloudflare).check_in()
             self.assertEqual(
-                [a["message"] for a in result.attempts if a["step"] == "Turnstile 无头浏览器"],
-                ["无头浏览器不可用：未安装 Playwright"],
+                [a["message"] for a in result.attempts if a["step"] == "Turnstile 浏览器"],
+                ["浏览器不可用：未安装 Playwright"],
             )
         self.assertEqual(len(missing.widgets), 1)
+
+    async def test_a_missing_display_is_not_cached_for_the_whole_context(self) -> None:
+        """Xvfb can be installed while the context is alive, so retry next time."""
+        browser = FakeBrowser()
+        browser.token = BrowserUnavailable("有头浏览器需要显示环境（DISPLAY / WAYLAND_DISPLAY），当前没有；请安装 Xvfb")
+        cloudflare = context(browser)
+        failed = await create_adapter(self._site(), self._session(), None, cloudflare).check_in()
+        self.assertFalse(failed.success)
+        browser.token = TOKEN
+        result = await create_adapter(self._site(), self._session(), None, cloudflare).check_in()
+        self.assertTrue(result.success, result.message)
 
     async def test_the_token_joins_the_query_of_a_configured_url(self) -> None:
         """Ahead of a fragment, which is never sent, and after a query already there."""
@@ -664,6 +704,100 @@ class TurnstileCheckInTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.success, result.message)
         self.assertEqual(
             [call["url"] for call in session.calls if "/checkin" in call["url"]], [configured, with_token]
+        )
+
+    async def test_the_token_replaces_a_stale_turnstile_value(self) -> None:
+        """New-API reads one turnstile parameter, and an earlier one would win."""
+        configured = f"{self.CHECKIN}?turnstile=stale#today"
+        with_token = f"{self.CHECKIN}?{TOKEN_QUERY}#today"
+        session = self._session()
+        session.routes[("POST", configured)] = FakeResponse(200, self.REFUSED)
+        session.routes[("POST", with_token)] = FakeResponse(200, '{"success":true,"message":"签到成功"}')
+        site = self._site(checkin={"path": configured, "protocol": "post"})
+        result = await create_adapter(site, session, None, context(FakeBrowser())).check_in()
+        self.assertTrue(result.success, result.message)
+        self.assertEqual(
+            [call["url"] for call in session.calls if "/checkin" in call["url"]], [configured, with_token]
+        )
+
+    async def test_other_query_encoding_is_preserved_when_adding_the_token(self) -> None:
+        configured = f"{self.CHECKIN}?sig=a%2Fb%2Bc&x=1#today"
+        with_token = f"{self.CHECKIN}?sig=a%2Fb%2Bc&x=1&{TOKEN_QUERY}#today"
+        session = self._session()
+        session.routes[("POST", configured)] = FakeResponse(200, self.REFUSED)
+        session.routes[("POST", with_token)] = FakeResponse(200, '{"success":true,"message":"签到成功"}')
+        site = self._site(checkin={"path": configured, "protocol": "post"})
+        result = await create_adapter(site, session, None, context(FakeBrowser())).check_in()
+        self.assertTrue(result.success, result.message)
+        self.assertEqual(
+            [call["url"] for call in session.calls if "/checkin" in call["url"]], [configured, with_token]
+        )
+
+    async def test_a_turnstile_refusal_with_an_error_status_is_retried(self) -> None:
+        """A fork may refuse with a 403 JSON body instead of a 200 one."""
+        session = self._session()
+        session.routes[("POST", self.CHECKIN)] = FakeResponse(403, self.REFUSED)
+        result = await create_adapter(self._site(), session, None, context(FakeBrowser())).check_in()
+        self.assertTrue(result.success, result.message)
+        first_signin = next(a for a in result.attempts if a["step"] == "签到")
+        self.assertIn("Turnstile", first_signin["message"])
+        self.assertNotIn("凭据无效", first_signin["message"])
+        self.assertEqual(
+            [call["url"] for call in session.calls if "/checkin" in call["url"]],
+            [self.CHECKIN, f"{self.CHECKIN}?{TOKEN_QUERY}"],
+        )
+
+    async def test_a_token_refusal_with_an_error_status_is_not_blamed_on_the_credential(self) -> None:
+        refused = FakeResponse(403, '{"success":false,"message":"Turnstile 校验失败，请刷新重试！"}')
+        session = self._session(with_token=refused)
+        result = await create_adapter(self._site(), session, None, context(FakeBrowser())).check_in()
+        self.assertFalse(result.success)
+        self.assertFalse(result.expired)
+        self.assertIn("Turnstile 校验失败", result.message)
+        self.assertNotIn('{"success":false', result.message)
+        self.assertNotIn("凭据已失效", result.message)
+
+    async def test_a_path_prefix_station_uses_its_own_site_key(self) -> None:
+        """The host root may serve another station, so keep base_url's prefix."""
+        prefix = f"{BASE}/relay"
+        checkin = f"{prefix}/api/user/checkin"
+        session = FakeSession({
+            ("GET", f"{prefix}/api/user/self"): FakeResponse(
+                200, json.dumps({"success": True, "data": {"id": 7, "quota": 500000}})
+            ),
+            ("POST", checkin): FakeResponse(200, self.REFUSED),
+            ("GET", f"{prefix}/api/status"): FakeResponse(
+                200, '{"success":true,"data":{"turnstile_check":true,"turnstile_site_key":"0xPREFIX"}}'
+            ),
+            ("GET", f"{BASE}/api/status"): FakeResponse(
+                200, '{"success":true,"data":{"turnstile_check":true,"turnstile_site_key":"0xROOT"}}'
+            ),
+            ("POST", f"{checkin}?{TOKEN_QUERY}"): FakeResponse(
+                200, '{"success":true,"message":"签到成功"}'
+            ),
+        })
+        browser = FakeBrowser()
+        result = await create_adapter(self._site(base_url=prefix), session, None, context(browser)).check_in()
+        self.assertTrue(result.success, result.message)
+        self.assertEqual(browser.widgets[0], (f"{prefix}/console/personal", "0xPREFIX", "http://p:1"))
+
+    async def test_the_widget_uses_the_configured_endpoint_host(self) -> None:
+        """A site key allows the hostname of the page it is rendered on."""
+        endpoint = "https://other.example.com/api/user/checkin"
+        session = self._session()
+        session.routes[("GET", "https://other.example.com/api/status")] = FakeResponse(
+            200, '{"success":true,"data":{"turnstile_check":true,"turnstile_site_key":"0xOTHER"}}'
+        )
+        session.routes[("POST", endpoint)] = FakeResponse(200, self.REFUSED)
+        session.routes[("POST", f"{endpoint}?{TOKEN_QUERY}")] = FakeResponse(
+            200, '{"success":true,"message":"签到成功"}'
+        )
+        site = self._site(checkin={"path": endpoint, "protocol": "post"})
+        browser = FakeBrowser()
+        result = await create_adapter(site, session, None, context(browser)).check_in()
+        self.assertTrue(result.success, result.message)
+        self.assertEqual(
+            browser.widgets[0], ("https://other.example.com/console/personal", "0xOTHER", "http://p:1")
         )
 
     async def test_the_token_request_still_carries_a_proof_of_work(self) -> None:

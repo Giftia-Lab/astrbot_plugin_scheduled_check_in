@@ -39,6 +39,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -276,6 +277,111 @@ async def install_playwright(installer: Any, target_dir: str | None) -> str:
         if not version:
             raise ReinstallError("pip 已执行完毕，但没有找到安装后的 Playwright")
         return version
+
+
+async def _run_apt(apt: str, args: tuple[str, ...], env: dict[str, str], timeout: float) -> bool:
+    """Run one apt-get command, stopping the process on timeout or cancellation."""
+    process = await asyncio.create_subprocess_exec(
+        apt, *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+        env=env,
+        start_new_session=True,
+    )
+
+    def kill_tree() -> None:
+        # apt-get spawns dpkg; killing only apt-get would leave its helper
+        # running and holding the package-manager lock.
+        if hasattr(os, "killpg"):
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(process.pid, signal.SIGKILL)
+                return
+        with contextlib.suppress(ProcessLookupError, OSError):
+            process.kill()
+
+    try:
+        output, _ = await asyncio.wait_for(process.communicate(), timeout)
+    except asyncio.TimeoutError:
+        kill_tree()
+        await process.wait()
+        logger.warning("apt-get %s timed out after %g seconds", " ".join(args), timeout)
+        return False
+    except asyncio.CancelledError:
+        kill_tree()
+        await process.wait()
+        raise
+    if process.returncode != 0:
+        lines = (output or b"").decode("utf-8", "replace").strip().splitlines()
+        logger.warning(
+            "apt-get %s failed (exit %s): %s",
+            " ".join(args),
+            process.returncode,
+            "\n".join(lines[-8:]) or "没有输出",
+        )
+        return False
+    return True
+
+
+async def _install_xvfb() -> bool:
+    """Install Xvfb on a root Linux container; whether it is available now."""
+    if not sys.platform.startswith("linux") or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return False
+    apt = shutil.which("apt-get")
+    if not apt:
+        return False
+    env = dict(os.environ)
+    env["DEBIAN_FRONTEND"] = "noninteractive"
+    for args, timeout in (
+        (("update", "-qq"), 120),
+        (("install", "-y", "--no-install-recommends", "xvfb"), 300),
+    ):
+        if not await _run_apt(apt, args, env, timeout):
+            return False
+    return shutil.which("Xvfb") is not None
+
+
+def xvfb_status() -> dict[str, Any]:
+    """Whether the display-less Linux setup can give the headed browser a display."""
+    from .browser import display_available
+
+    linux = sys.platform.startswith("linux")
+    return {
+        "platform": sys.platform,
+        "linux": linux,
+        "available": shutil.which("Xvfb") is not None,
+        "has_display": display_available(),
+        "installing": _lock.locked() and _job == "xvfb",
+        "can_install": bool(
+            linux and shutil.which("apt-get") and hasattr(os, "geteuid") and os.geteuid() == 0
+        ),
+    }
+
+
+async def install_xvfb() -> str:
+    """Install Xvfb with the system package manager (apt-get, as root on Linux).
+
+    Returns:
+        The Xvfb executable now on PATH.
+
+    Raises:
+        ReinstallError: Not Linux, no apt-get, not root, or apt-get failed.
+    """
+    if not sys.platform.startswith("linux"):
+        raise ReinstallError("Xvfb 只在 Linux 上需要")
+    if shutil.which("Xvfb"):
+        return shutil.which("Xvfb") or ""
+    if not shutil.which("apt-get"):
+        raise ReinstallError("未找到 apt-get，无法自动安装 Xvfb：请在镜像里使用系统包管理器安装 xvfb")
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        raise ReinstallError(
+            "需要 root 权限才能用 apt-get 安装 Xvfb：请让容器以 root 运行，或在镜像里执行 "
+            "apt-get install -y xvfb 后重建"
+        )
+    async with _pip_job("xvfb"):
+        installed = await _install_xvfb()
+    if not installed:
+        raise ReinstallError("apt-get 安装 Xvfb 失败，详情见 AstrBot 日志")
+    return shutil.which("Xvfb") or ""
 
 
 def chromium_status() -> dict[str, Any]:

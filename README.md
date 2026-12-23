@@ -131,11 +131,29 @@
       布局（窗口有边框、屏幕留出任务栏、显示滚动条）。`navigator.webdriver`、插件列表、`window.chrome`、权限、WebGL 与
       客户端提示在新版无头模式下本就与有头一致，用脚本覆盖反而会留下可被检测的痕迹，因此不改。
     - 验证要求勾选复选框（交互式质询）时，插件通过无障碍树定位 Turnstile 控件内的复选框，把鼠标分步移过去后点击。
+      控件既可能在 `challenges.cloudflare.com`，也可能在中国区网络的 `challenges.cloudflare-cn.com`，两处都会查找。
     - **站点自带的 Turnstile 验证（New-API 签到）**：New-API 开启「Turnstile 用户校验」后，签到接口会以
       `Turnstile token 为空` 拒绝不带 token 的请求。此时插件从站点的 `/api/status` 读取 `turnstile_site_key`，
-      让无头浏览器在该站点的地址上渲染这个 Turnstile 控件（页面由浏览器本地应答，不会访问站点；需要勾选时同样自动勾选），
-      取得 token 后以 `?turnstile=<token>` 重发一次签到。token 一次有效，不写入日志；取不到时如实报告原因，不会判成凭据失效。
-      该功能与上面的无头浏览器共用同一开关与浏览器设置，无需按站点配置。
+      让浏览器在该站点的地址上渲染这个 Turnstile 控件（页面由浏览器本地应答，不会访问站点；取得 token 时强制使用有头模式，
+      需要勾选时同样自动勾选）。
+      Turnstile 控件创建时固定为全球区或中国区，站点密钥里看不出是哪一个，插件会把两个地区的控件同时渲染，取先签发的 token
+      （只有一个地区能签发，另一地区报错后会被舍弃）；token 也可能只从回调里取得，不一定有隐藏输入框。取得后用
+      `?turnstile=<token>` 重发一次签到，并替换地址里原有的 `turnstile` 参数。token 一次有效，不写入日志；取不到时如实报告原因，不会判成凭据失效。
+      控件报 `300*` / `600*`（如 `600010`）表示 Cloudflare 判定当前浏览器环境异常（无 GPU 的 Linux 容器里的 Chromium 较常见），
+      原因会写进结果与日志；可改用 Chrome/Edge，或安装 Xvfb 提供虚拟显示。
+      该功能与上面的 Cloudflare 浏览器共用同一开关与浏览器设置，无需按站点配置。
+    - **用原生 Playwright 绕过环境检测**：Cloudflare Turnstile 会探测 Playwright 在受控页面启用 CDP `Runtime` 域后留下的
+      特征——例如 `console.log` 一个带 `stack` getter 的对象，getter 被调用就说明被自动化控制。插件在所有浏览器
+      上下文里注入脚本，把 `console` 的方法换成不调用原生的代理，探测不再触发；同时去掉 Playwright 给 Chromium 加的
+      一批自动化开关（`--disable-component-update`、`--disable-default-apps`、`--disable-extensions`、`--disable-popup-blocking`、
+      `--disable-ipc-flooding-protection` 等，见 `core/browser.py` 的 `_IGNORED_DEFAULT_ARGS`）。
+      没有 GPU 的 Docker 容器里 WebGL 只有软件渲染（SwiftShader），插件在 Linux 上把 `WEBGL_debug_renderer_info` 的
+      vendor/renderer 包装成普通 Linux 硬件显卡（其他平台保留真实值；`toString` 仍为原生），并显式传入
+      `--enable-unsafe-swiftshader` 让 WebGL 可用。
+      取得 Turnstile token 时改用**有头**浏览器；普通请求仍按你的无头设置。**不需要额外安装 Patchright 等依赖。**
+      有桌面的系统直接开窗口；没有显示器的 Linux / Docker 用 `Xvfb` 虚拟显示：在「浏览器组件」里点
+      「安装 Xvfb（虚拟显示）」按钮（以 root 运行且带 `apt-get` 时可用），或自行执行
+      `apt-get install -y xvfb` / 使用带桌面的机器。插件不会在启动时自动安装系统软件包。
     - 在「全局设置 → 网络与常规」可开关此功能、选择浏览器、切换无头模式、设置超时（默认 60 秒），并用「检测浏览器」确认能否启动。
       「使用的浏览器」只列出在运行 AstrBot 的机器上检测到的浏览器（附版本号）：Chrome / Edge 按 Playwright 自己查找的安装位置检测，
       Chromium 看 Playwright 的下载目录，都不启动浏览器，因此列出的就是 Playwright 能找到的。已保存但不再检测到的选项会标为「未检测到」保留。

@@ -90,7 +90,9 @@ LOCK_NOTIFY_SENT_KEY = "lock_notify_sent"
 
 # Settings rows the plugin manages itself. They live in the same table but are
 # kept out of the user-facing dictionary the dashboard reads and writes back.
-_INTERNAL_KEYS = (*_VAULT_KEYS, LOCK_NOTIFY_SENT_KEY)
+# "xvfb_status" is a computed runtime status, not a configuration value, and
+# must never be persisted from a settings save.
+_INTERNAL_KEYS = (*_VAULT_KEYS, LOCK_NOTIFY_SENT_KEY, "xvfb_status")
 
 # Key slot types. The user-key slot is created with encryption and can never be
 # removed, so losing every passkey can never lock the data away for good.

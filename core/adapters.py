@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode, urlsplit, urlunsplit
+from urllib.parse import unquote, urlencode, urlsplit, urlunsplit
 
 from curl_cffi.requests import AsyncSession
 
@@ -886,7 +886,7 @@ class BaseCheckInAdapter(ABC):
         challenge is solved, and whether ML-DSA goes into every attempt's TLS
         handshake, retries included. Cloudflare challenges are handled
         regardless; the run's Cloudflare context retries them directly in
-        the headless browser when enabled.
+        the browser when enabled.
         """
         request_headers = self._merge_challenge_cookies(headers)
         response, cloudflare_detail = await self._send_past_cloudflare(
@@ -972,6 +972,7 @@ class BaseCheckInAdapter(ABC):
             response.status not in (401, 403)
             or not (auth.oauth and auth.reused_session)
             or response.cloudflare
+            or self._turnstile_refusal_message(response)
         ):
             return response, auth
 
@@ -1004,6 +1005,7 @@ class BaseCheckInAdapter(ABC):
             )
             raise
 
+        turnstile_refused = self._turnstile_refusal_message(response)
         if is_acw_sc_v2_challenge(response.text):
             message = self._waf_message(response)
         elif response.cloudflare:
@@ -1012,7 +1014,10 @@ class BaseCheckInAdapter(ABC):
         elif response.new_api_user_refused:
             message = self._new_api_user_message(response)
         elif response.status in (401, 403):
-            message = "鉴权失败：凭据无效或已过期 (401/403)"
+            if turnstile_refused:
+                message = f"站点要求 Turnstile 验证，并非凭据失效：{turnstile_refused[:200]}"
+            else:
+                message = "鉴权失败：凭据无效或已过期 (401/403)"
         else:
             message = self._response_message(None, response.text) or f"HTTP {response.status}"
         self._record_attempt(
@@ -1025,6 +1030,7 @@ class BaseCheckInAdapter(ABC):
                 and not is_acw_sc_v2_challenge(response.text)
                 # Refused with a 200, which is no success.
                 and not response.pow_refused
+                and not turnstile_refused
             ),
             message=message,
             response_text=response.text,
@@ -1168,6 +1174,22 @@ class BaseCheckInAdapter(ABC):
         if not isinstance(payload, dict):
             return None, f"响应结构非法 (HTTP {response.status})"
         return payload, ""
+
+    def _turnstile_refusal_message(self, response: Any) -> str:
+        """The station's Turnstile refusal text, or "" when this is not one."""
+        if response.cloudflare or response.pow_failure:
+            return ""
+        raw = str(response.text or "")
+        try:
+            payload = json.loads(raw)
+        except (TypeError, ValueError):
+            payload = None
+        if isinstance(payload, dict):
+            message = str(payload.get("message") or payload.get("msg") or "")
+            if payload.get("success") is not True and "turnstile" in message.lower():
+                return message.strip()
+            return ""
+        return raw.strip() if "turnstile" in raw.lower() else ""
 
     # ------------------------------------------------------------------
     # new-api-user probing
@@ -1510,21 +1532,34 @@ class NewApiAdapter(BaseCheckInAdapter):
         """Get a token for the Turnstile check a station put on its check-in.
 
         The station publishes its widget's site key in ``/api/status``, and the
-        headless browser has that widget issue the token.
+        browser (always headed) has that widget issue the token.
 
         Returns:
             Tuple of ``(token, error)``; the error says why there is no token,
             without blaming the credential.
         """
         blame = "站点签到要求 Turnstile 验证，并非凭据失效；"
-        # The page the station's own widget is on.
-        page_url = f"{self.base_url}/console/personal"
+        # The station root serving the check-in endpoint. A base_url with a
+        # path prefix is a different station from the host root, so keep the
+        # prefix when the endpoint lives under it.
+        endpoint_url = self._action_url(self.checkin, _NEW_API_CHECKIN_PATH)
+        endpoint = urlsplit(endpoint_url)
+        endpoint_origin = f"{endpoint.scheme}://{endpoint.netloc}"
+        if (
+            endpoint.scheme in ("http", "https")
+            and endpoint.netloc
+            and not (endpoint_url == self.base_url or endpoint_url.startswith(self.base_url + "/"))
+        ):
+            station_root = endpoint_origin
+        else:
+            station_root = self.base_url
+        page_url = f"{station_root}/console/personal"
         if self.cloudflare is None:
-            error = "无头浏览器不可用：未配置浏览器"
-            self._record_step("Turnstile 无头浏览器", "GET", page_url, message=error)
+            error = "浏览器不可用：未配置浏览器"
+            self._record_step("Turnstile 浏览器", "GET", page_url, message=error)
             return "", f"{blame}{error}"
         response = await self._traced_request(
-            "GET", f"{self.base_url}/api/status", self._base_headers(), "获取 Turnstile 站点密钥"
+            "GET", f"{station_root}/api/status", self._base_headers(), "获取 Turnstile 站点密钥"
         )
         payload, error = self._parse_json(response)
         data = payload.get("data") if payload is not None else None
@@ -1568,28 +1603,35 @@ class NewApiAdapter(BaseCheckInAdapter):
             response, auth = await self._request_with_pow(
                 method, url, auth, self.checkin, POW_PURPOSE_CHECKIN, "签到"
             )
-            refusal, _ = self._parse_json(response)
-            if (
-                auth.ok
-                and refusal is not None
-                and refusal.get("success") is not True
-                and "turnstile" in str(refusal.get("message") or "").lower()
-            ):
+            if self._turnstile_refusal_message(response):
                 token, error = await self._turnstile_token()
                 if error:
                     return False, error, False
-                query = urlencode({"turnstile": token})
-                self._url_secrets.update((token, query.partition("=")[2]))
-                # Into the query proper: after a fragment it would never be sent.
+                encoded = urlencode({"turnstile": token}).partition("=")[2]
+                self._url_secrets.update((token, encoded))
+                # Replace any turnstile value already on the configured URL: the
+                # station reads one, and a stale earlier one would win. Edit the
+                # raw query so every other component keeps its exact encoding
+                # (a signed query would break if we decoded and re-encoded it).
+                # Into the query proper too — after a fragment it is never sent.
                 parts = urlsplit(url)
+                segments = [
+                    segment
+                    for segment in (parts.query.split("&") if parts.query else [])
+                    if unquote(segment.partition("=")[0]).lower() != "turnstile"
+                ]
+                segments.append(urlencode({"turnstile": token}))
                 response, auth = await self._request_with_pow(
                     method,
-                    urlunsplit(parts._replace(query=f"{parts.query}&{query}" if parts.query else query)),
+                    urlunsplit(parts._replace(query="&".join(segments))),
                     auth,
                     self.checkin,
                     POW_PURPOSE_CHECKIN,
                     "签到（携带 Turnstile token）",
                 )
+                refused = self._turnstile_refusal_message(response)
+                if refused:
+                    return False, f"站点拒绝了 Turnstile 验证：{refused}", False
         except Exception as exc:
             return False, f"请求异常: {exc}", False
         if not auth.ok:

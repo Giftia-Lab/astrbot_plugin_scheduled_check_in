@@ -3219,6 +3219,36 @@ function renderPlaywrightSetup() {
     : '下载经由 AstrBot 进程的 HTTPS_PROXY 代理。';
   // A download may have just added Chromium; keep what the form has chosen.
   renderBrowserChannelOptions(document.getElementById('setting-cf-browser-channel').value || 'auto');
+  renderXvfbSetup();
+}
+
+function renderXvfbSetup() {
+  const box = document.getElementById('xvfb-setup');
+  if (!box) return;
+  const info = settings.xvfb_status || {};
+  const button = document.getElementById('btn-install-xvfb');
+  const status = document.getElementById('xvfb-status');
+  const isLinux = info.linux === true || String(info.platform || '').startsWith('linux');
+  if (!isLinux) {
+    box.style.display = 'none';
+    return;
+  }
+  box.style.display = '';
+  button.style.display = info.available ? 'none' : '';
+  button.disabled = info.installing === true;
+  if (info.installing) {
+    status.textContent = '正在安装 Xvfb，请稍候…';
+  } else if (info.available) {
+    status.textContent = info.has_display
+      ? 'Xvfb 已就绪（备用）：优先使用系统显示；若 Chromium 无法使用它，会自动启动 Xvfb。'
+      : 'Xvfb 已就绪：取 Turnstile token 时会自动启动虚拟显示。';
+  } else if (info.has_display) {
+    status.textContent = '当前检测到显示环境；若 Chromium 无法使用它，需要 Xvfb 回退。可点左侧按钮安装。';
+  } else if (info.can_install) {
+    status.textContent = '未安装 Xvfb：无显示器的 Linux 取 Turnstile token 需要有头浏览器，请点左侧按钮安装（需要 root + apt-get）。';
+  } else {
+    status.textContent = '未安装 Xvfb；当前容器无法自动安装（需要 Linux + root + apt-get）。请在镜像里执行 apt-get install -y xvfb 后重建。';
+  }
 }
 
 async function copyCommand(id) {
@@ -3316,6 +3346,33 @@ function downloadChromium() {
       pendingText: '正在下载 Chromium，请勿关闭本页…',
       failureText: '下载 Chromium 失败'
     })
+  );
+}
+
+function installXvfb() {
+  showConfirm(
+    '将通过 apt-get 在运行 AstrBot 的机器上安装 Xvfb 虚拟显示（仅 Linux，需要 root 权限），可能需要一两分钟，确定继续？',
+    async () => {
+      const button = document.getElementById('btn-install-xvfb');
+      const status = document.getElementById('xvfb-status');
+      button.disabled = true;
+      status.textContent = '正在安装 Xvfb，请稍候…';
+      let data = null;
+      try {
+        data = await apiPostReportingErrors('/api/dependencies/xvfb/install', {});
+      } catch (e) {
+        data = { status: 'error', message: '安装 Xvfb 失败（详情见 AstrBot 日志）' };
+      }
+      if (data?.status === 'ok' && data.xvfb_status) {
+        settings.xvfb_status = data.xvfb_status;
+        renderXvfbSetup();
+        showToast(data.message || 'Xvfb 已安装', 'success', 8000);
+        return;
+      }
+      button.disabled = false;
+      status.textContent = data?.message || '安装 Xvfb 失败';
+      showToast(status.textContent, 'error', 10000);
+    }
   );
 }
 
