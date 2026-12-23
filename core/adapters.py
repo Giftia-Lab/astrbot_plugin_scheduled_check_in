@@ -1005,6 +1005,7 @@ class BaseCheckInAdapter(ABC):
             )
             raise
 
+        turnstile_refused = self._turnstile_refusal_message(response)
         if is_acw_sc_v2_challenge(response.text):
             message = self._waf_message(response)
         elif response.cloudflare:
@@ -1013,9 +1014,8 @@ class BaseCheckInAdapter(ABC):
         elif response.new_api_user_refused:
             message = self._new_api_user_message(response)
         elif response.status in (401, 403):
-            refusal = self._turnstile_refusal_message(response)
-            if refusal:
-                message = f"站点要求 Turnstile 验证，并非凭据失效：{refusal[:200]}"
+            if turnstile_refused:
+                message = f"站点要求 Turnstile 验证，并非凭据失效：{turnstile_refused[:200]}"
             else:
                 message = "鉴权失败：凭据无效或已过期 (401/403)"
         else:
@@ -1030,6 +1030,7 @@ class BaseCheckInAdapter(ABC):
                 and not is_acw_sc_v2_challenge(response.text)
                 # Refused with a 200, which is no success.
                 and not response.pow_refused
+                and not turnstile_refused
             ),
             message=message,
             response_text=response.text,
@@ -1178,13 +1179,17 @@ class BaseCheckInAdapter(ABC):
         """The station's Turnstile refusal text, or "" when this is not one."""
         if response.cloudflare or response.pow_failure:
             return ""
-        refusal, _ = self._parse_json(response)
-        message = str((refusal or {}).get("message") or (refusal or {}).get("msg") or "")
-        if refusal is None and "turnstile" in str(response.text or "").lower():
-            message = str(response.text or "")
-        if (refusal is None or refusal.get("success") is not True) and "turnstile" in message.lower():
-            return message.strip()
-        return ""
+        raw = str(response.text or "")
+        try:
+            payload = json.loads(raw)
+        except (TypeError, ValueError):
+            payload = None
+        if isinstance(payload, dict):
+            message = str(payload.get("message") or payload.get("msg") or "")
+            if payload.get("success") is not True and "turnstile" in message.lower():
+                return message.strip()
+            return ""
+        return raw.strip() if "turnstile" in raw.lower() else ""
 
     # ------------------------------------------------------------------
     # new-api-user probing

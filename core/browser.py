@@ -202,9 +202,10 @@ _TURNSTILE_ERROR_SCRIPT = "() => (window.__turnstileState || {}).error || ''"
 #   Cloudflare probes that leak: with Runtime.enable on, logging an object with
 #   a "stack" getter runs the getter. The console methods become proxies that
 #   do not call the native function, so the probe no longer fires.
-# - A GPU-less container (Docker) has no hardware WebGL; SwiftShader's renderer
-#   string is itself a bot signal. The vendor/renderer getters are wrapped to
-#   report a normal hardware GPU instead (toString stays native via Proxy).
+# - A GPU-less Linux container has no hardware WebGL; SwiftShader's renderer
+#   string is itself a bot signal. Only on Linux, the vendor/renderer getters
+#   are wrapped to report a plausible NVIDIA OpenGL GPU instead (toString
+#   stays native via Proxy). Other platforms keep their own GPU strings.
 _TURNSTILE_INIT_SCRIPT = """(() => {
   const names = ['log','info','warn','error','debug','dir','dirxml','table','trace',
     'group','groupCollapsed','groupEnd','assert','count','countReset','time','timeLog',
@@ -216,21 +217,26 @@ _TURNSTILE_INIT_SCRIPT = """(() => {
         console[name] = new Proxy(original, {apply: () => undefined});
     } catch (e) {}
   }
-  const VENDOR = 'Google Inc. (AMD)';
-  const RENDERER = 'ANGLE (Microsoft Corporation, D3D12 (AMD Radeon(TM) 610M), OpenGL 4.2)';
-  const patch = (proto) => {
-    try {
-      const orig = proto.getParameter;
-      const wrapped = new Proxy(orig, { apply(target, thisArg, args) {
-        if (args[0] === 37445) return VENDOR;
-        if (args[0] === 37446) return RENDERER;
-        return Reflect.apply(target, thisArg, args);
-      }});
-      Object.defineProperty(proto, 'getParameter', {value: wrapped, writable: true, configurable: true});
-    } catch (e) {}
-  };
-  patch(WebGLRenderingContext.prototype);
-  if (typeof WebGL2RenderingContext !== 'undefined') patch(WebGL2RenderingContext.prototype);
+  // Only a GPU-less Linux browser (SwiftShader) needs masking. Leave the
+  // platform's own GPU strings alone elsewhere; a Windows D3D12 string on a
+  // Linux page is itself an inconsistent fingerprint.
+  if (/Linux/.test(navigator.platform || navigator.userAgent)) {
+    const VENDOR = 'Google Inc. (NVIDIA)';
+    const RENDERER = 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060/PCIe/SSE2, OpenGL 4.6.0 NVIDIA 535.183.01)';
+    const patch = (proto) => {
+      try {
+        const orig = proto.getParameter;
+        const wrapped = new Proxy(orig, { apply(target, thisArg, args) {
+          if (args[0] === 37445) return VENDOR;
+          if (args[0] === 37446) return RENDERER;
+          return Reflect.apply(target, thisArg, args);
+        }});
+        Object.defineProperty(proto, 'getParameter', {value: wrapped, writable: true, configurable: true});
+      } catch (e) {}
+    };
+    patch(WebGLRenderingContext.prototype);
+    if (typeof WebGL2RenderingContext !== 'undefined') patch(WebGL2RenderingContext.prototype);
+  }
 })();"""
 
 

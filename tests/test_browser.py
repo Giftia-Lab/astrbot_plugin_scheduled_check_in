@@ -561,6 +561,7 @@ class TurnstileCheckInTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(steps[1:5], [
             "签到", "获取 Turnstile 站点密钥", "Turnstile 浏览器", "签到（携带 Turnstile token）",
         ])
+        self.assertFalse(next(a for a in result.attempts if a["step"] == "签到")["success"])
         self._assert_token_is_nowhere(result)
 
     def _assert_token_is_nowhere(self, result: Any) -> None:
@@ -753,6 +754,7 @@ class TurnstileCheckInTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result.success)
         self.assertFalse(result.expired)
         self.assertIn("Turnstile 校验失败", result.message)
+        self.assertNotIn('{"success":false', result.message)
         self.assertNotIn("凭据已失效", result.message)
 
     async def test_a_path_prefix_station_uses_its_own_site_key(self) -> None:
