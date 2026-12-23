@@ -134,13 +134,14 @@
       控件既可能在 `challenges.cloudflare.com`，也可能在中国区网络的 `challenges.cloudflare-cn.com`，两处都会查找。
     - **站点自带的 Turnstile 验证（New-API 签到）**：New-API 开启「Turnstile 用户校验」后，签到接口会以
       `Turnstile token 为空` 拒绝不带 token 的请求。此时插件从站点的 `/api/status` 读取 `turnstile_site_key`，
-      让无头浏览器在该站点的地址上渲染这个 Turnstile 控件（页面由浏览器本地应答，不会访问站点；需要勾选时同样自动勾选）。
+      让浏览器在该站点的地址上渲染这个 Turnstile 控件（页面由浏览器本地应答，不会访问站点；取得 token 时强制使用有头模式，
+      需要勾选时同样自动勾选）。
       Turnstile 控件创建时固定为全球区或中国区，站点密钥里看不出是哪一个，插件会把两个地区的控件同时渲染，取先签发的 token
       （只有一个地区能签发，另一地区报错后会被舍弃）；token 也可能只从回调里取得，不一定有隐藏输入框。取得后用
       `?turnstile=<token>` 重发一次签到，并替换地址里原有的 `turnstile` 参数。token 一次有效，不写入日志；取不到时如实报告原因，不会判成凭据失效。
       控件报 `300*` / `600*`（如 `600010`）表示 Cloudflare 判定当前浏览器环境异常（无 GPU 的 Linux 容器里的 Chromium 较常见），
-      原因会写进结果与日志；可改用 Chrome/Edge，或在有显示器的桌面环境关闭无头模式。
-      该功能与上面的无头浏览器共用同一开关与浏览器设置，无需按站点配置。
+      原因会写进结果与日志；可改用 Chrome/Edge，或安装 Xvfb 提供虚拟显示。
+      该功能与上面的 Cloudflare 浏览器共用同一开关与浏览器设置，无需按站点配置。
     - **用原生 Playwright 绕过环境检测**：Cloudflare Turnstile 会探测 Playwright 在受控页面启用 CDP `Runtime` 域后留下的
       特征——例如 `console.log` 一个带 `stack` getter 的对象，getter 被调用就说明被自动化控制。插件在取 Turnstile token
       的上下文里注入脚本，把 `console` 的方法换成不调用原生的代理，探测不再触发；同时去掉 Playwright 给 Chromium 加的

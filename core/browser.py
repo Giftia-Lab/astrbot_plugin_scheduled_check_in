@@ -1109,12 +1109,17 @@ class BrowserSolver:
                 and env is None
                 and self._xvfb is None
                 and sys.platform.startswith("linux")
-                and shutil.which("Xvfb")
             ):
-                # The ambient display exists but Chromium could not use it
-                # (e.g. its X auth is missing). A virtual display may work.
-                env = await self._display_env(force_xvfb=True)
-                failures = await self._launch_channels(options, env)
+                if _display_kind() == "x11" and _wayland_display_available():
+                    # X11 accepted a connection but Chromium may still fail its
+                    # auth handshake; try the Wayland session instead of Xvfb.
+                    failures = await self._launch_channels(
+                        options, None, ("--ozone-platform=wayland",)
+                    )
+                if failures and shutil.which("Xvfb"):
+                    # Ambient displays exist but Chromium could not use them.
+                    env = await self._display_env(force_xvfb=True)
+                    failures = await self._launch_channels(options, env)
         except BaseException:
             await self.aclose()
             raise

@@ -3229,7 +3229,7 @@ function renderXvfbSetup() {
   const button = document.getElementById('btn-install-xvfb');
   const status = document.getElementById('xvfb-status');
   const isLinux = info.linux === true || String(info.platform || '').startsWith('linux');
-  if (!isLinux || info.has_display) {
+  if (!isLinux) {
     box.style.display = 'none';
     return;
   }
@@ -3239,7 +3239,11 @@ function renderXvfbSetup() {
   if (info.installing) {
     status.textContent = '正在安装 Xvfb，请稍候…';
   } else if (info.available) {
-    status.textContent = 'Xvfb 已就绪：取 Turnstile token 时会自动启动虚拟显示。';
+    status.textContent = info.has_display
+      ? 'Xvfb 已就绪（备用）：优先使用系统显示；若 Chromium 无法使用它，会自动启动 Xvfb。'
+      : 'Xvfb 已就绪：取 Turnstile token 时会自动启动虚拟显示。';
+  } else if (info.has_display) {
+    status.textContent = '当前检测到显示环境；若 Chromium 无法使用它，需要 Xvfb 回退。可点左侧按钮安装。';
   } else if (info.can_install) {
     status.textContent = '未安装 Xvfb：无显示器的 Linux 取 Turnstile token 需要有头浏览器，请点左侧按钮安装（需要 root + apt-get）。';
   } else {
