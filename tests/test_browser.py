@@ -556,7 +556,7 @@ class TurnstileCheckInTests(unittest.IsolatedAsyncioTestCase):
         )
         steps = [attempt["step"] for attempt in result.attempts]
         self.assertEqual(steps[1:5], [
-            "签到", "获取 Turnstile 站点密钥", "Turnstile 无头浏览器", "签到（携带 Turnstile token）",
+            "签到", "获取 Turnstile 站点密钥", "Turnstile 浏览器", "签到（携带 Turnstile token）",
         ])
         self._assert_token_is_nowhere(result)
 
@@ -631,12 +631,12 @@ class TurnstileCheckInTests(unittest.IsolatedAsyncioTestCase):
         missing.token = BrowserUnavailable("未安装 Playwright")
         cases = [
             (context(FakeBrowser()), no_key, "未提供 turnstile_site_key", False),
-            (context(FakeBrowser(), browser_fallback=False), None, "无头浏览器验证已在全局设置中关闭", True),
-            (context(None), None, "无头浏览器不可用：未配置浏览器", True),
-            (None, None, "无头浏览器不可用：未配置浏览器", True),
+            (context(FakeBrowser(), browser_fallback=False), None, "浏览器验证已在全局设置中关闭", True),
+            (context(None), None, "浏览器不可用：未配置浏览器", True),
+            (None, None, "浏览器不可用：未配置浏览器", True),
             (context(timed_out, browser_timeout=30), None, "Chrome 153 在 30 秒内未取得 Turnstile token", True),
-            (context(crashed), None, "无头浏览器请求异常：net::ERR_TIMED_OUT", True),
-            (context(missing), None, "无头浏览器不可用：未安装 Playwright", True),
+            (context(crashed), None, "浏览器请求异常：net::ERR_TIMED_OUT", True),
+            (context(missing), None, "浏览器不可用：未安装 Playwright", True),
         ]
         for cloudflare, status, expected, traced in cases:
             with self.subTest(expected=expected):
@@ -651,7 +651,7 @@ class TurnstileCheckInTests(unittest.IsolatedAsyncioTestCase):
                     [call["url"] for call in session.calls if "/checkin" in call["url"]], [self.CHECKIN]
                 )
                 # The browser's own step says why, wherever it got that far.
-                browser_steps = [a for a in result.attempts if a["step"] == "Turnstile 无头浏览器"]
+                browser_steps = [a for a in result.attempts if a["step"] == "Turnstile 浏览器"]
                 self.assertEqual([a["message"] for a in browser_steps], [expected] if traced else [])
 
     async def test_a_widget_client_error_is_named_in_the_reason(self) -> None:
@@ -672,10 +672,21 @@ class TurnstileCheckInTests(unittest.IsolatedAsyncioTestCase):
         for _ in range(2):
             result = await create_adapter(self._site(), self._session(), None, cloudflare).check_in()
             self.assertEqual(
-                [a["message"] for a in result.attempts if a["step"] == "Turnstile 无头浏览器"],
-                ["无头浏览器不可用：未安装 Playwright"],
+                [a["message"] for a in result.attempts if a["step"] == "Turnstile 浏览器"],
+                ["浏览器不可用：未安装 Playwright"],
             )
         self.assertEqual(len(missing.widgets), 1)
+
+    async def test_a_missing_display_is_not_cached_for_the_whole_context(self) -> None:
+        """Xvfb can be installed while the context is alive, so retry next time."""
+        browser = FakeBrowser()
+        browser.token = BrowserUnavailable("有头浏览器需要显示环境（DISPLAY / WAYLAND_DISPLAY），当前没有；请安装 Xvfb")
+        cloudflare = context(browser)
+        failed = await create_adapter(self._site(), self._session(), None, cloudflare).check_in()
+        self.assertFalse(failed.success)
+        browser.token = TOKEN
+        result = await create_adapter(self._site(), self._session(), None, cloudflare).check_in()
+        self.assertTrue(result.success, result.message)
 
     async def test_the_token_joins_the_query_of_a_configured_url(self) -> None:
         """Ahead of a fragment, which is never sent, and after a query already there."""
@@ -711,6 +722,9 @@ class TurnstileCheckInTests(unittest.IsolatedAsyncioTestCase):
         session.routes[("POST", self.CHECKIN)] = FakeResponse(403, self.REFUSED)
         result = await create_adapter(self._site(), session, None, context(FakeBrowser())).check_in()
         self.assertTrue(result.success, result.message)
+        first_signin = next(a for a in result.attempts if a["step"] == "签到")
+        self.assertIn("Turnstile", first_signin["message"])
+        self.assertNotIn("凭据无效", first_signin["message"])
         self.assertEqual(
             [call["url"] for call in session.calls if "/checkin" in call["url"]],
             [self.CHECKIN, f"{self.CHECKIN}?{TOKEN_QUERY}"],

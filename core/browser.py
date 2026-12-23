@@ -1,4 +1,4 @@
-"""Getting past a Cloudflare managed challenge in a real, headless browser.
+"""Getting past a Cloudflare managed challenge in a real browser.
 
 A managed challenge is solved by the widget's JavaScript, and its clearance is
 bound to the TLS fingerprint and IP address that solved it: a curl_cffi session
@@ -52,6 +52,7 @@ import random
 import shutil
 import socket
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Iterable
@@ -406,15 +407,35 @@ def display_available() -> bool:
 
 _XVFB_LOCK = threading.Lock()
 _XVFB_RESERVED: set[int] = set()
+_XVFB_LOCK_FDS: dict[int, int] = {}
 
 
 def _reserve_xvfb_number() -> int | None:
-    """Pick and reserve a display number, so concurrent solvers do not collide."""
+    """Pick and reserve a display number atomically, even across processes."""
+    import fcntl
+
     with _XVFB_LOCK:
         for number in range(90, 190):
-            if number not in _XVFB_RESERVED and not os.path.exists(f"/tmp/.X11-unix/X{number}"):
-                _XVFB_RESERVED.add(number)
-                return number
+            if number in _XVFB_RESERVED or os.path.exists(f"/tmp/.X11-unix/X{number}"):
+                continue
+            lock_path = os.path.join(tempfile.gettempdir(), f".astrbot-xvfb-{number}.lock")
+            fd = -1
+            try:
+                fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                if fd >= 0:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                continue
+            if os.path.exists(f"/tmp/.X11-unix/X{number}"):
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    os.close(fd)
+                continue
+            _XVFB_RESERVED.add(number)
+            _XVFB_LOCK_FDS[number] = fd
+            return number
     return None
 
 
@@ -425,6 +446,16 @@ def _release_xvfb_number(display: str) -> None:
         return
     with _XVFB_LOCK:
         _XVFB_RESERVED.discard(number)
+        fd = _XVFB_LOCK_FDS.pop(number, None)
+        if fd is not None:
+            import fcntl
+
+            with contextlib.suppress(OSError):
+                os.unlink(os.path.join(tempfile.gettempdir(), f".astrbot-xvfb-{number}.lock"))
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 def _same_page(first: str, second: str) -> bool:
@@ -650,7 +681,7 @@ class _Document:
 
 
 class BrowserSolver:
-    """One headless browser, launched on first use and closed once idle.
+    """One browser, launched on first use and closed once idle.
 
     Lives as long as the plugin, so consecutive runs reuse the process. Every
     request gets a fresh context: credentials of one site never share a cookie
@@ -810,8 +841,8 @@ class BrowserSolver:
                     proxy=_proxy_settings(proxy),
                     ignore_https_errors=not verify,
                 )
-                await context.add_init_script(_TURNSTILE_INIT_SCRIPT)
                 try:
+                    await context.add_init_script(_TURNSTILE_INIT_SCRIPT)
                     key = html.escape(sitekey, quote=True)
                     if "{script}" in _TURNSTILE_PAGE:
                         bodies = [
@@ -940,36 +971,43 @@ class BrowserSolver:
                     "有头浏览器需要显示环境（DISPLAY / WAYLAND_DISPLAY），当前没有；"
                     "请安装 Xvfb（例如 apt-get install -y xvfb）后重试，或在有桌面的机器上运行 AstrBot"
                 )
-            number = _reserve_xvfb_number()
-            if number is None:
-                raise BrowserUnavailable("找不到空闲的 X 显示编号来启动 Xvfb")
-            display = f":{number}"
-            try:
-                process = await asyncio.create_subprocess_exec(
-                    xvfb, display, "-screen", "0", "1920x1080x24", "-nolisten", "tcp",
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
-            except BaseException:
-                _release_xvfb_number(display)
-                raise
-            self._xvfb, self._xvfb_display = process, display
-            for _ in range(50):
-                if process.returncode is not None or os.path.exists(f"/tmp/.X11-unix/X{number}"):
-                    break
-                await asyncio.sleep(0.1)
-            if process.returncode is not None:
-                self._xvfb, self._xvfb_display = None, ""
-                _release_xvfb_number(display)
-                raise BrowserUnavailable(f"Xvfb 启动失败（退出码 {process.returncode}）")
-            if not os.path.exists(f"/tmp/.X11-unix/X{number}"):
-                with contextlib.suppress(ProcessLookupError):
-                    process.kill()
-                await process.wait()
-                self._xvfb, self._xvfb_display = None, ""
-                _release_xvfb_number(display)
-                raise BrowserUnavailable("Xvfb 启动超时：显示套接字没有就绪")
-            logger.info("Started Xvfb on %s for the headed Turnstile browser", display)
+            last_failure = ""
+            for _attempt in range(3):
+                number = _reserve_xvfb_number()
+                if number is None:
+                    raise BrowserUnavailable("找不到空闲的 X 显示编号来启动 Xvfb")
+                display = f":{number}"
+                try:
+                    process = await asyncio.create_subprocess_exec(
+                        xvfb, display, "-screen", "0", "1920x1080x24", "-nolisten", "tcp",
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                except BaseException:
+                    _release_xvfb_number(display)
+                    raise
+                self._xvfb, self._xvfb_display = process, display
+                for _ in range(50):
+                    if process.returncode is not None or os.path.exists(f"/tmp/.X11-unix/X{number}"):
+                        break
+                    await asyncio.sleep(0.1)
+                if process.returncode is not None:
+                    last_failure = f"退出码 {process.returncode}"
+                    self._xvfb, self._xvfb_display = None, ""
+                    _release_xvfb_number(display)
+                    continue
+                if not os.path.exists(f"/tmp/.X11-unix/X{number}"):
+                    with contextlib.suppress(ProcessLookupError):
+                        process.kill()
+                    await process.wait()
+                    last_failure = "显示套接字没有就绪"
+                    self._xvfb, self._xvfb_display = None, ""
+                    _release_xvfb_number(display)
+                    continue
+                logger.info("Started Xvfb on %s for the headed Turnstile browser", display)
+                break
+            else:
+                raise BrowserUnavailable(f"Xvfb 启动失败（{last_failure or '没有可用显示编号'}）")
         env = dict(os.environ)
         env["DISPLAY"] = self._xvfb_display
         return env

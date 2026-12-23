@@ -886,7 +886,7 @@ class BaseCheckInAdapter(ABC):
         challenge is solved, and whether ML-DSA goes into every attempt's TLS
         handshake, retries included. Cloudflare challenges are handled
         regardless; the run's Cloudflare context retries them directly in
-        the headless browser when enabled.
+        the browser when enabled.
         """
         request_headers = self._merge_challenge_cookies(headers)
         response, cloudflare_detail = await self._send_past_cloudflare(
@@ -1012,7 +1012,11 @@ class BaseCheckInAdapter(ABC):
         elif response.new_api_user_refused:
             message = self._new_api_user_message(response)
         elif response.status in (401, 403):
-            message = "鉴权失败：凭据无效或已过期 (401/403)"
+            refusal = self._turnstile_refusal_message(response)
+            if refusal:
+                message = f"站点要求 Turnstile 验证，并非凭据失效：{refusal[:200]}"
+            else:
+                message = "鉴权失败：凭据无效或已过期 (401/403)"
         else:
             message = self._response_message(None, response.text) or f"HTTP {response.status}"
         self._record_attempt(
@@ -1169,9 +1173,9 @@ class BaseCheckInAdapter(ABC):
             return None, f"响应结构非法 (HTTP {response.status})"
         return payload, ""
 
-    def _turnstile_refusal_message(self, response: Any, auth: _AuthContext) -> str:
+    def _turnstile_refusal_message(self, response: Any) -> str:
         """The station's Turnstile refusal text, or "" when this is not one."""
-        if not auth.ok or response.cloudflare or response.pow_failure:
+        if response.cloudflare or response.pow_failure:
             return ""
         refusal, _ = self._parse_json(response)
         message = str((refusal or {}).get("message") or (refusal or {}).get("msg") or "")
@@ -1522,7 +1526,7 @@ class NewApiAdapter(BaseCheckInAdapter):
         """Get a token for the Turnstile check a station put on its check-in.
 
         The station publishes its widget's site key in ``/api/status``, and the
-        headless browser has that widget issue the token.
+        browser (always headed) has that widget issue the token.
 
         Returns:
             Tuple of ``(token, error)``; the error says why there is no token,
@@ -1539,8 +1543,8 @@ class NewApiAdapter(BaseCheckInAdapter):
             origin = self.base_url
         page_url = f"{origin}/console/personal"
         if self.cloudflare is None:
-            error = "无头浏览器不可用：未配置浏览器"
-            self._record_step("Turnstile 无头浏览器", "GET", page_url, message=error)
+            error = "浏览器不可用：未配置浏览器"
+            self._record_step("Turnstile 浏览器", "GET", page_url, message=error)
             return "", f"{blame}{error}"
         # The widget is rendered on the endpoint's origin; take its site key from
         # that same station when the endpoint is a different host. Fall back to
@@ -1599,7 +1603,7 @@ class NewApiAdapter(BaseCheckInAdapter):
             response, auth = await self._request_with_pow(
                 method, url, auth, self.checkin, POW_PURPOSE_CHECKIN, "签到"
             )
-            if self._turnstile_refusal_message(response, auth):
+            if auth.ok and self._turnstile_refusal_message(response):
                 token, error = await self._turnstile_token()
                 if error:
                     return False, error, False
@@ -1623,7 +1627,7 @@ class NewApiAdapter(BaseCheckInAdapter):
                     POW_PURPOSE_CHECKIN,
                     "签到（携带 Turnstile token）",
                 )
-                refused = self._turnstile_refusal_message(response, auth)
+                refused = self._turnstile_refusal_message(response) if auth.ok else ""
                 if refused:
                     return False, f"站点拒绝了 Turnstile 验证：{refused}", False
         except Exception as exc:

@@ -1,6 +1,6 @@
 """Recognising a Cloudflare challenge, and getting a request past it.
 
-A challenged request is re-issued directly from a headless browser that
+A challenged request is re-issued directly from a browser that
 solves the challenge (see :mod:`core.browser`), when Playwright is installed
 and the option is on. The same browser gets the token a site's own Turnstile
 widget guards a request with.
@@ -92,7 +92,7 @@ def _as_bool(value: Any, default: bool) -> bool:
 class CloudflareOptions:
     """User settings governing challenge handling."""
 
-    # Re-issue a challenged request directly from a headless browser.
+    # Re-issue a challenged request directly from a browser.
     # Only takes effect with a browser handed to the context.
     browser_fallback: bool = True
     browser_headless: bool = True
@@ -166,8 +166,8 @@ class CloudflareContext:
         """Initialize the context.
 
         Args:
-            options: Settings; the defaults enable the headless browser.
-            browser: The plugin's headless browser. Without one a challenge
+            options: Settings; the defaults enable the browser.
+            browser: The plugin's browser. Without one a challenge
                 is only reported.
         """
         self.options = options or CloudflareOptions()
@@ -222,7 +222,7 @@ class CloudflareContext:
         request: BrowserRequest,
         record: Recorder | None,
     ) -> tuple[Any | None, str]:
-        """Re-issue the request from the headless browser.
+        """Re-issue the request from the browser.
 
         Returns:
             Tuple of the response that got through (None if it did not) and a
@@ -324,12 +324,12 @@ class CloudflareContext:
         Returns:
             Tuple of ``(token, error)``; the error says why there is no token.
         """
-        step = "Turnstile 无头浏览器"
+        step = "Turnstile 浏览器"
         unavailable = ""
         if not self.options.browser_fallback:
-            unavailable = "无头浏览器验证已在全局设置中关闭"
+            unavailable = "浏览器验证已在全局设置中关闭"
         elif self._browser is None:
-            unavailable = "无头浏览器不可用：未配置浏览器"
+            unavailable = "浏览器不可用：未配置浏览器"
         elif self._browser_unavailable:
             unavailable = self._browser_unavailable
         if unavailable:
@@ -360,12 +360,16 @@ class CloudflareContext:
                 )
                 detail = str(getattr(self._browser, "last_turnstile_error", "") or "")
         except BrowserUnavailable as exc:
-            self._browser_unavailable = f"无头浏览器不可用：{exc}"
-            _record(record, step, "GET", page_url, message=self._browser_unavailable)
+            message = f"浏览器不可用：{exc}"
+            # Missing display / Xvfb can be fixed from the dashboard while this
+            # context is still alive, so do not cache that failure.
+            if "Xvfb" not in str(exc) and "显示环境" not in str(exc):
+                self._browser_unavailable = message
+            _record(record, step, "GET", page_url, message=message)
             logger.warning("Cloudflare browser unavailable: %s", exc)
-            return "", self._browser_unavailable
+            return "", message
         except Exception as exc:
-            message = f"无头浏览器请求异常：{exc}"
+            message = f"浏览器请求异常：{exc}"
             _record(record, step, "GET", page_url, message=message, error=str(exc))
             logger.warning(
                 "Turnstile browser failed on %s: %s",
