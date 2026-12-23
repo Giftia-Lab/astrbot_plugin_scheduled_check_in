@@ -143,12 +143,12 @@
       原因会写进结果与日志；可改用 Chrome/Edge，或安装 Xvfb 提供虚拟显示。
       该功能与上面的 Cloudflare 浏览器共用同一开关与浏览器设置，无需按站点配置。
     - **用原生 Playwright 绕过环境检测**：Cloudflare Turnstile 会探测 Playwright 在受控页面启用 CDP `Runtime` 域后留下的
-      特征——例如 `console.log` 一个带 `stack` getter 的对象，getter 被调用就说明被自动化控制。插件在取 Turnstile token
-      的上下文里注入脚本，把 `console` 的方法换成不调用原生的代理，探测不再触发；同时去掉 Playwright 给 Chromium 加的
+      特征——例如 `console.log` 一个带 `stack` getter 的对象，getter 被调用就说明被自动化控制。插件在所有浏览器
+      上下文里注入脚本，把 `console` 的方法换成不调用原生的代理，探测不再触发；同时去掉 Playwright 给 Chromium 加的
       一批自动化开关（`--disable-component-update`、`--disable-default-apps`、`--disable-extensions`、`--disable-popup-blocking`、
       `--disable-ipc-flooding-protection` 等，见 `core/browser.py` 的 `_IGNORED_DEFAULT_ARGS`）。
       没有 GPU 的 Docker 容器里 WebGL 只有软件渲染（SwiftShader），插件同时把 `WEBGL_debug_renderer_info` 的
-      vendor/renderer 包装成普通硬件显卡（仍保留原生 `toString`），并保留 `--enable-unsafe-swiftshader` 让 WebGL 可用。
+      vendor/renderer 包装成普通硬件显卡（仍保留原生 `toString`），并显式传入 `--enable-unsafe-swiftshader` 让 WebGL 可用。
       取得 Turnstile token 时改用**有头**浏览器；普通请求仍按你的无头设置。**不需要额外安装 Patchright 等依赖。**
       有桌面的系统直接开窗口；没有显示器的 Linux / Docker 用 `Xvfb` 虚拟显示：在「浏览器组件」里点
       「安装 Xvfb（虚拟显示）」按钮（以 root 运行且带 `apt-get` 时可用），或自行执行

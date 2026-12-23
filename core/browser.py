@@ -826,6 +826,7 @@ class BrowserSolver:
                     ignore_https_errors=not request.verify,
                 )
                 try:
+                    await context.add_init_script(_TURNSTILE_INIT_SCRIPT)
                     clearance = list(clearance)
                     if clearance:
                         await context.add_cookies(clearance)

@@ -88,6 +88,7 @@ class LiveBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(proxy_patch.stop)
         self.hits: list[tuple] = []
         self.proofs: list[tuple] = []
+        self.marks: list[str] = []
         app = web.Application()
         app.add_routes(
             [
@@ -101,6 +102,7 @@ class LiveBrowserTests(unittest.IsolatedAsyncioTestCase):
                 web.get("/widget", self.widget),
                 web.get("/geometry", self.geometry),
                 web.get("/console/personal", self.console),
+                web.get("/mark/{name}", self.mark),
                 web.get("/relay/authorize", self.relay_authorize),
                 web.get("/relay/sso", self.relay_sso),
                 web.get("/relay/callback", self.relay_callback),
@@ -159,6 +161,10 @@ class LiveBrowserTests(unittest.IsolatedAsyncioTestCase):
     async def root(self, request: web.Request) -> web.Response:
         # Never challenged: vsllm.cc's rule covers /api/user/checkin alone.
         return web.Response(text="<html>home</html>", content_type="text/html")
+
+    async def mark(self, request: web.Request) -> web.Response:
+        self.marks.append(request.match_info["name"])
+        return web.Response(text="ok")
 
     async def checkin(self, request: web.Request) -> web.Response:
         # The gate is Cloudflare's edge, in front of the origin, so it
@@ -443,20 +449,25 @@ class LiveBrowserTests(unittest.IsolatedAsyncioTestCase):
         )
         with mock.patch.object(browser_module, "_TURNSTILE_PAGE", page):
             token, _ = await self.solver.turnstile_token(
-                f"{self.base}/console/personal", "0xKEY", BrowserOptions(timeout=5)
+                f"{self.base}/console/personal", "0xKEY", BrowserOptions(timeout=5, headless=True)
             )
         self.assertEqual(token, "0xKEY.callback-token")
 
     async def test_a_refused_region_leaves_the_other_widget_to_issue(self) -> None:
         page = """<html><body><script>
-window.__turnstileState = {token: '', error: '{script}' === 'refused' ? '400021' : ''};
-if ('{script}' === 'other') window.__turnstileState.token = '0xKEY.other-region';
+window.__turnstileState = {token: '', error: ''};
+const name = '{script}';
+fetch('/mark/' + name).then(() => {
+  if (name === 'refused') window.__turnstileState.error = '400021';
+  else window.__turnstileState.token = '0xKEY.other-region';
+});
 </script></body></html>"""
         with mock.patch.object(browser_module, "_TURNSTILE_SCRIPTS", ("refused", "other")), \
                 mock.patch.object(browser_module, "_TURNSTILE_PAGE", page):
             token, _ = await self.solver.turnstile_token(
-                f"{self.base}/console/personal", "0xKEY", BrowserOptions(timeout=5)
+                f"{self.base}/console/personal", "0xKEY", BrowserOptions(timeout=5, headless=True)
             )
+        self.assertEqual(sorted(set(self.marks)), ["other", "refused"])
         self.assertEqual(token, "0xKEY.other-region")
 
     async def test_a_browser_command_that_stalls_ends_with_the_timeout(self) -> None:
