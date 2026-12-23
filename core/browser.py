@@ -52,6 +52,7 @@ import random
 import shutil
 import socket
 import sys
+import threading
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -387,8 +388,10 @@ def display_available() -> bool:
             number = display.rsplit(":", 1)[-1].split(".", 1)[0]
             # A bare ":0" is the local X socket; an abstract or TCP display
             # cannot be checked this cheaply, so trust it.
-            return not number.isdigit() or _display_socket_accepts(f"/tmp/.X11-unix/X{number}")
-        return True
+            if not number.isdigit() or _display_socket_accepts(f"/tmp/.X11-unix/X{number}"):
+                return True
+        else:
+            return True
     wayland = os.environ.get("WAYLAND_DISPLAY", "").strip()
     if wayland:
         path = wayland
@@ -399,6 +402,29 @@ def display_available() -> bool:
             path = os.path.join(runtime, path)
         return _display_socket_accepts(path)
     return False
+
+
+_XVFB_LOCK = threading.Lock()
+_XVFB_RESERVED: set[int] = set()
+
+
+def _reserve_xvfb_number() -> int | None:
+    """Pick and reserve a display number, so concurrent solvers do not collide."""
+    with _XVFB_LOCK:
+        for number in range(90, 190):
+            if number not in _XVFB_RESERVED and not os.path.exists(f"/tmp/.X11-unix/X{number}"):
+                _XVFB_RESERVED.add(number)
+                return number
+    return None
+
+
+def _release_xvfb_number(display: str) -> None:
+    try:
+        number = int(display.removeprefix(":").split(".", 1)[0])
+    except ValueError:
+        return
+    with _XVFB_LOCK:
+        _XVFB_RESERVED.discard(number)
 
 
 def _same_page(first: str, second: str) -> bool:
@@ -664,7 +690,9 @@ class BrowserSolver:
             with contextlib.suppress(Exception):
                 await playwright.stop()
         xvfb, self._xvfb = self._xvfb, None
-        self._xvfb_display = ""
+        display, self._xvfb_display = self._xvfb_display, ""
+        if display:
+            _release_xvfb_number(display)
         if xvfb is not None:
             with contextlib.suppress(Exception):
                 xvfb.terminate()
@@ -770,10 +798,12 @@ class BrowserSolver:
             Exception: Anything else the browser raised; the caller reports it.
         """
         async with self._lock:
-            deadline = time.monotonic() + options.timeout
             self.last_turnstile_error = ""
             await self._ensure(options)
             try:
+                # Startup (Playwright, a headed browser, Xvfb) must not eat the
+                # widget's polling window.
+                deadline = time.monotonic() + options.timeout
                 context = await self._browser.new_context(
                     user_agent=self._user_agent or None,
                     no_viewport=True,
@@ -901,24 +931,28 @@ class BrowserSolver:
         if display_available():
             return None
         if self._xvfb is None or self._xvfb.returncode is not None:
+            if self._xvfb is not None:
+                _release_xvfb_number(self._xvfb_display)
+                self._xvfb, self._xvfb_display = None, ""
             xvfb = shutil.which("Xvfb")
             if not xvfb:
                 raise BrowserUnavailable(
                     "有头浏览器需要显示环境（DISPLAY / WAYLAND_DISPLAY），当前没有；"
                     "请安装 Xvfb（例如 apt-get install -y xvfb）后重试，或在有桌面的机器上运行 AstrBot"
                 )
-            number = next(
-                (n for n in range(90, 190) if not os.path.exists(f"/tmp/.X11-unix/X{n}")),
-                None,
-            )
+            number = _reserve_xvfb_number()
             if number is None:
                 raise BrowserUnavailable("找不到空闲的 X 显示编号来启动 Xvfb")
             display = f":{number}"
-            process = await asyncio.create_subprocess_exec(
-                xvfb, display, "-screen", "0", "1920x1080x24", "-nolisten", "tcp",
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    xvfb, display, "-screen", "0", "1920x1080x24", "-nolisten", "tcp",
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+            except BaseException:
+                _release_xvfb_number(display)
+                raise
             self._xvfb, self._xvfb_display = process, display
             for _ in range(50):
                 if process.returncode is not None or os.path.exists(f"/tmp/.X11-unix/X{number}"):
@@ -926,12 +960,14 @@ class BrowserSolver:
                 await asyncio.sleep(0.1)
             if process.returncode is not None:
                 self._xvfb, self._xvfb_display = None, ""
+                _release_xvfb_number(display)
                 raise BrowserUnavailable(f"Xvfb 启动失败（退出码 {process.returncode}）")
             if not os.path.exists(f"/tmp/.X11-unix/X{number}"):
                 with contextlib.suppress(ProcessLookupError):
                     process.kill()
                 await process.wait()
                 self._xvfb, self._xvfb_display = None, ""
+                _release_xvfb_number(display)
                 raise BrowserUnavailable("Xvfb 启动超时：显示套接字没有就绪")
             logger.info("Started Xvfb on %s for the headed Turnstile browser", display)
         env = dict(os.environ)

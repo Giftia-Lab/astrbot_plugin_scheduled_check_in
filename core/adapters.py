@@ -1169,6 +1169,18 @@ class BaseCheckInAdapter(ABC):
             return None, f"响应结构非法 (HTTP {response.status})"
         return payload, ""
 
+    def _turnstile_refusal_message(self, response: Any, auth: _AuthContext) -> str:
+        """The station's Turnstile refusal text, or "" when this is not one."""
+        if not auth.ok or response.cloudflare or response.pow_failure:
+            return ""
+        refusal, _ = self._parse_json(response)
+        message = str((refusal or {}).get("message") or (refusal or {}).get("msg") or "")
+        if refusal is None and "turnstile" in str(response.text or "").lower():
+            message = str(response.text or "")
+        if (refusal is None or refusal.get("success") is not True) and "turnstile" in message.lower():
+            return message.strip()
+        return ""
+
     # ------------------------------------------------------------------
     # new-api-user probing
     # ------------------------------------------------------------------
@@ -1534,7 +1546,7 @@ class NewApiAdapter(BaseCheckInAdapter):
         # that same station when the endpoint is a different host. Fall back to
         # base_url for a reverse proxy that only hosts the check-in path.
         roots = [origin] if origin == self.base_url else [origin, self.base_url]
-        sitekey, error = "", ""
+        sitekey, error, key_origin = "", "", origin
         for root in roots:
             response = await self._traced_request(
                 "GET", f"{root}/api/status", self._base_headers(), "获取 Turnstile 站点密钥"
@@ -1543,9 +1555,13 @@ class NewApiAdapter(BaseCheckInAdapter):
             data = payload.get("data") if payload is not None else None
             sitekey = str(data.get("turnstile_site_key") or "").strip() if isinstance(data, dict) else ""
             if sitekey:
+                key_origin = root
                 break
         if not sitekey:
             return "", f"{blame}{error or '站点 /api/status 未提供 turnstile_site_key'}"
+        # Render on the host that issued the key: a widget only issues tokens
+        # for the hostnames its site key allows.
+        page_url = f"{key_origin}/console/personal"
         token, error = await self.cloudflare.turnstile_token(
             page_url,
             sitekey,
@@ -1583,20 +1599,7 @@ class NewApiAdapter(BaseCheckInAdapter):
             response, auth = await self._request_with_pow(
                 method, url, auth, self.checkin, POW_PURPOSE_CHECKIN, "签到"
             )
-            refusal, _ = self._parse_json(response)
-            message = str((refusal or {}).get("message") or (refusal or {}).get("msg") or "")
-            if refusal is None and not response.cloudflare and not response.pow_failure:
-                # A station whose Turnstile refusal comes with an error status
-                # (or a non-JSON body) still names Turnstile in its text.
-                if "turnstile" in str(response.text or "").lower():
-                    message = str(response.text or "")
-            if (
-                auth.ok
-                and not response.cloudflare
-                and not response.pow_failure
-                and (refusal is None or refusal.get("success") is not True)
-                and "turnstile" in message.lower()
-            ):
+            if self._turnstile_refusal_message(response, auth):
                 token, error = await self._turnstile_token()
                 if error:
                     return False, error, False
@@ -1620,6 +1623,9 @@ class NewApiAdapter(BaseCheckInAdapter):
                     POW_PURPOSE_CHECKIN,
                     "签到（携带 Turnstile token）",
                 )
+                refused = self._turnstile_refusal_message(response, auth)
+                if refused:
+                    return False, f"站点拒绝了 Turnstile 验证：{refused}", False
         except Exception as exc:
             return False, f"请求异常: {exc}", False
         if not auth.ok:

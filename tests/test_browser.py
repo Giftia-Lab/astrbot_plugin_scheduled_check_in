@@ -65,6 +65,7 @@ class FakeBrowser:
         self.widgets: list[tuple[str, str, str | None]] = []
         # Whether each of those was to check TLS certificates.
         self.verified: list[bool] = []
+        self.last_turnstile_error = ""
 
     async def request(self, request: BrowserRequest, options: BrowserOptions, clearance: Any = ()) -> BrowserOutcome:
         self.calls.append((request, options, list(clearance)))
@@ -81,6 +82,12 @@ class FakeBrowser:
         if isinstance(self.token, Exception):
             raise self.token
         return self.token, "Chrome 153"
+
+    async def turnstile_token_result(
+        self, url: str, sitekey: str, options: BrowserOptions, proxy: str | None = None, verify: bool = True
+    ) -> tuple[str, str, str]:
+        token, label = await self.turnstile_token(url, sitekey, options, proxy, verify)
+        return token, label, self.last_turnstile_error
 
 
 def context(browser: Any, **options: Any) -> CloudflareContext:
@@ -708,6 +715,31 @@ class TurnstileCheckInTests(unittest.IsolatedAsyncioTestCase):
             [call["url"] for call in session.calls if "/checkin" in call["url"]],
             [self.CHECKIN, f"{self.CHECKIN}?{TOKEN_QUERY}"],
         )
+
+    async def test_a_token_refusal_with_an_error_status_is_not_blamed_on_the_credential(self) -> None:
+        refused = FakeResponse(403, '{"success":false,"message":"Turnstile 校验失败，请刷新重试！"}')
+        session = self._session(with_token=refused)
+        result = await create_adapter(self._site(), session, None, context(FakeBrowser())).check_in()
+        self.assertFalse(result.success)
+        self.assertFalse(result.expired)
+        self.assertIn("Turnstile 校验失败", result.message)
+        self.assertNotIn("凭据已失效", result.message)
+
+    async def test_a_fallback_site_key_renders_on_the_host_that_issued_it(self) -> None:
+        endpoint = "https://other.example.com/api/user/checkin"
+        session = self._session()
+        session.routes[("GET", "https://other.example.com/api/status")] = FakeResponse(
+            200, '{"success":true,"data":{}}'
+        )
+        session.routes[("POST", endpoint)] = FakeResponse(200, self.REFUSED)
+        session.routes[("POST", f"{endpoint}?{TOKEN_QUERY}")] = FakeResponse(
+            200, '{"success":true,"message":"签到成功"}'
+        )
+        site = self._site(checkin={"path": endpoint, "protocol": "post"})
+        browser = FakeBrowser()
+        result = await create_adapter(site, session, None, context(browser)).check_in()
+        self.assertTrue(result.success, result.message)
+        self.assertEqual(browser.widgets[0], (f"{BASE}/console/personal", "0xKEY", "http://p:1"))
 
     async def test_the_widget_uses_the_configured_endpoint_host(self) -> None:
         """A site key allows the hostname of the page it is rendered on."""
