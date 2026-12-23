@@ -384,12 +384,8 @@ def _display_socket_accepts(path: str) -> bool:
         return False
 
 
-def display_available() -> bool:
-    """Whether DISPLAY points at an X11 server that answers.
-
-    Chromium uses X11 by default, so a Wayland-only session does not count:
-    on such a host _display_env() starts Xvfb instead.
-    """
+def _x11_display_available() -> bool:
+    """Whether DISPLAY points at an X11 server that answers."""
     display = os.environ.get("DISPLAY", "").strip()
     if not display or ":" not in display:
         return False
@@ -404,6 +400,34 @@ def display_available() -> bool:
             return True
     except OSError:
         return False
+
+
+def _wayland_display_available() -> bool:
+    """Whether WAYLAND_DISPLAY points at a Wayland socket that answers."""
+    wayland = os.environ.get("WAYLAND_DISPLAY", "").strip()
+    if not wayland:
+        return False
+    path = wayland
+    if not os.path.isabs(path):
+        runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+        if not runtime:
+            return False
+        path = os.path.join(runtime, path)
+    return _display_socket_accepts(path)
+
+
+def _display_kind() -> str:
+    """The kind of ambient display Chromium can use, if any."""
+    if _x11_display_available():
+        return "x11"
+    if _wayland_display_available():
+        return "wayland"
+    return ""
+
+
+def display_available() -> bool:
+    """Whether an ambient display (X11 or Wayland) is available."""
+    return bool(_display_kind())
 
 
 _XVFB_LOCK = threading.Lock()
@@ -457,8 +481,6 @@ def _release_xvfb_number(display: str) -> None:
         if fd is not None:
             import fcntl
 
-            with contextlib.suppress(OSError):
-                os.unlink(os.path.join(tempfile.gettempdir(), f".astrbot-xvfb-{number}.lock"))
             with contextlib.suppress(OSError):
                 fcntl.flock(fd, fcntl.LOCK_UN)
             with contextlib.suppress(OSError):
@@ -721,24 +743,31 @@ class BrowserSolver:
         browser, playwright = self._browser, self._playwright
         self._browser = self._playwright = None
         self._launched_with = None
-        if browser is not None:
-            with contextlib.suppress(Exception):
-                await browser.close()
-        if playwright is not None:
-            with contextlib.suppress(Exception):
-                await playwright.stop()
-        xvfb, self._xvfb = self._xvfb, None
-        display, self._xvfb_display = self._xvfb_display, ""
-        if display:
-            _release_xvfb_number(display)
-        if xvfb is not None:
-            with contextlib.suppress(Exception):
-                xvfb.terminate()
-            try:
-                await asyncio.wait_for(xvfb.wait(), 3)
-            except Exception:
+        try:
+            if browser is not None:
                 with contextlib.suppress(Exception):
-                    xvfb.kill()
+                    await browser.close()
+            if playwright is not None:
+                with contextlib.suppress(Exception):
+                    await playwright.stop()
+        finally:
+            xvfb, self._xvfb = self._xvfb, None
+            display, self._xvfb_display = self._xvfb_display, ""
+            try:
+                if xvfb is not None:
+                    with contextlib.suppress(Exception):
+                        xvfb.terminate()
+                    try:
+                        await asyncio.wait_for(xvfb.wait(), 3)
+                    except asyncio.TimeoutError:
+                        pass
+                    finally:
+                        if xvfb.returncode is None:
+                            with contextlib.suppress(Exception):
+                                xvfb.kill()
+            finally:
+                if display:
+                    _release_xvfb_number(display)
 
     async def check(self, options: BrowserOptions) -> str:
         """Launch the browser if needed and name it; raises BrowserUnavailable."""
@@ -957,7 +986,7 @@ class BrowserSolver:
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
-    async def _display_env(self) -> dict[str, str] | None:
+    async def _display_env(self, force_xvfb: bool = False) -> dict[str, str] | None:
         """Environment for a headed browser, adding a virtual display if needed.
 
         Windows and macOS have a desktop to open a window on. Linux servers
@@ -966,7 +995,7 @@ class BrowserSolver:
         """
         if not sys.platform.startswith("linux"):
             return None
-        if display_available():
+        if not force_xvfb and display_available():
             return None
         if self._xvfb is None or self._xvfb.returncode is not None:
             if self._xvfb is not None:
@@ -997,7 +1026,9 @@ class BrowserSolver:
                     raise
                 self._xvfb, self._xvfb_display = process, display
                 for _ in range(50):
-                    if process.returncode is not None or os.path.exists(f"/tmp/.X11-unix/X{number}"):
+                    if process.returncode is not None or _display_socket_accepts(
+                        f"/tmp/.X11-unix/X{number}"
+                    ):
                         break
                     await asyncio.sleep(0.1)
                 if process.returncode is not None:
@@ -1005,7 +1036,7 @@ class BrowserSolver:
                     self._xvfb, self._xvfb_display = None, ""
                     _release_xvfb_number(display)
                     continue
-                if not os.path.exists(f"/tmp/.X11-unix/X{number}"):
+                if not _display_socket_accepts(f"/tmp/.X11-unix/X{number}"):
                     with contextlib.suppress(ProcessLookupError):
                         process.kill()
                     await process.wait()
@@ -1042,35 +1073,69 @@ class BrowserSolver:
         except Exception as exc:
             raise BrowserUnavailable(f"Playwright 启动失败：{exc}") from exc
 
+        failures: list[str] = []
         try:
             env = await self._display_env() if not options.headless else None
-            channels = AUTO_ORDER if options.channel == CHANNEL_AUTO else (options.channel,)
-            failures = []
-            for channel in channels:
-                launch: dict[str, Any] = {
-                    "channel": channel,
-                    "headless": options.headless,
-                    "args": [*_LAUNCH_ARGS, *(_HEADLESS_ARGS if options.headless else ())],
-                    "ignore_default_args": list(_IGNORED_DEFAULT_ARGS),
-                }
-                if env is not None:
-                    launch["env"] = env
-                try:
-                    browser = await self._playwright.chromium.launch(**launch)
-                except Exception as exc:
-                    failures.append(f"{CHANNEL_NAMES[channel]}：{str(exc).splitlines()[0][:160]}")
-                    continue
-                self._browser = browser
-                self._launched_with = wanted
-                self._label = f"{CHANNEL_NAMES[channel]} {browser.version.split('.')[0]}"
-                self._user_agent = await self._headful_user_agent(browser)
-                logger.info("Launched %s for Cloudflare challenges (headless=%s)", self._label, options.headless)
-                return
+            extra_args: tuple[str, ...] = ()
+            if not options.headless and self._xvfb is None and _display_kind() == "wayland":
+                extra_args = ("--ozone-platform=wayland",)
+            failures = await self._launch_channels(options, env, extra_args)
+            if (
+                failures
+                and not options.headless
+                and env is None
+                and self._xvfb is None
+                and sys.platform.startswith("linux")
+                and shutil.which("Xvfb")
+            ):
+                # The ambient display exists but Chromium could not use it
+                # (e.g. its X auth is missing). A virtual display may work.
+                env = await self._display_env(force_xvfb=True)
+                failures = await self._launch_channels(options, env)
         except BaseException:
             await self.aclose()
             raise
-        await self.aclose()
-        raise BrowserUnavailable(f"无法启动浏览器（{'；'.join(failures)}）。{INSTALL_HINT}")
+        if failures:
+            await self.aclose()
+            message = f"无法启动浏览器（{'；'.join(failures)}）。{INSTALL_HINT}"
+            if not options.headless:
+                message += " 若与显示环境有关，请确认 DISPLAY 可用，或安装 Xvfb 后重试"
+            raise BrowserUnavailable(message)
+
+    async def _launch_channels(
+        self,
+        options: BrowserOptions,
+        env: dict[str, str] | None,
+        extra_args: tuple[str, ...] = (),
+    ) -> list[str]:
+        """Try each configured browser channel; return failure descriptions."""
+        channels = AUTO_ORDER if options.channel == CHANNEL_AUTO else (options.channel,)
+        failures: list[str] = []
+        for channel in channels:
+            launch: dict[str, Any] = {
+                "channel": channel,
+                "headless": options.headless,
+                "args": [
+                    *_LAUNCH_ARGS,
+                    *extra_args,
+                    *(_HEADLESS_ARGS if options.headless else ()),
+                ],
+                "ignore_default_args": list(_IGNORED_DEFAULT_ARGS),
+            }
+            if env is not None:
+                launch["env"] = env
+            try:
+                browser = await self._playwright.chromium.launch(**launch)
+            except Exception as exc:
+                failures.append(f"{CHANNEL_NAMES[channel]}：{str(exc).splitlines()[0][:160]}")
+                continue
+            self._browser = browser
+            self._launched_with = (options.headless, options.channel)
+            self._label = f"{CHANNEL_NAMES[channel]} {browser.version.split('.')[0]}"
+            self._user_agent = await self._headful_user_agent(browser)
+            logger.info("Launched %s for Cloudflare challenges (headless=%s)", self._label, options.headless)
+            return []
+        return failures
 
     @staticmethod
     async def _headful_user_agent(browser: Any) -> str:

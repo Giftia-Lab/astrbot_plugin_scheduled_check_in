@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import unquote, urlencode, urlsplit, urlunsplit
 
 from curl_cffi.requests import AsyncSession
 
@@ -1610,18 +1610,20 @@ class NewApiAdapter(BaseCheckInAdapter):
                 encoded = urlencode({"turnstile": token}).partition("=")[2]
                 self._url_secrets.update((token, encoded))
                 # Replace any turnstile value already on the configured URL: the
-                # station reads one, and a stale earlier one would win. Into
-                # the query proper too — after a fragment it is never sent.
+                # station reads one, and a stale earlier one would win. Edit the
+                # raw query so every other component keeps its exact encoding
+                # (a signed query would break if we decoded and re-encoded it).
+                # Into the query proper too — after a fragment it is never sent.
                 parts = urlsplit(url)
-                params = [
-                    pair
-                    for pair in parse_qsl(parts.query, keep_blank_values=True)
-                    if pair[0].lower() != "turnstile"
+                segments = [
+                    segment
+                    for segment in (parts.query.split("&") if parts.query else [])
+                    if unquote(segment.partition("=")[0]).lower() != "turnstile"
                 ]
-                params.append(("turnstile", token))
+                segments.append(urlencode({"turnstile": token}))
                 response, auth = await self._request_with_pow(
                     method,
-                    urlunsplit(parts._replace(query=urlencode(params))),
+                    urlunsplit(parts._replace(query="&".join(segments))),
                     auth,
                     self.checkin,
                     POW_PURPOSE_CHECKIN,

@@ -716,6 +716,19 @@ class TurnstileCheckInTests(unittest.IsolatedAsyncioTestCase):
             [call["url"] for call in session.calls if "/checkin" in call["url"]], [configured, with_token]
         )
 
+    async def test_other_query_encoding_is_preserved_when_adding_the_token(self) -> None:
+        configured = f"{self.CHECKIN}?sig=a%2Fb%2Bc&x=1#today"
+        with_token = f"{self.CHECKIN}?sig=a%2Fb%2Bc&x=1&{TOKEN_QUERY}#today"
+        session = self._session()
+        session.routes[("POST", configured)] = FakeResponse(200, self.REFUSED)
+        session.routes[("POST", with_token)] = FakeResponse(200, '{"success":true,"message":"签到成功"}')
+        site = self._site(checkin={"path": configured, "protocol": "post"})
+        result = await create_adapter(site, session, None, context(FakeBrowser())).check_in()
+        self.assertTrue(result.success, result.message)
+        self.assertEqual(
+            [call["url"] for call in session.calls if "/checkin" in call["url"]], [configured, with_token]
+        )
+
     async def test_a_turnstile_refusal_with_an_error_status_is_retried(self) -> None:
         """A fork may refuse with a 403 JSON body instead of a 200 one."""
         session = self._session()
