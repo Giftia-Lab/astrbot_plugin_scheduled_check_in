@@ -435,6 +435,24 @@ _XVFB_RESERVED: set[int] = set()
 _XVFB_LOCK_FDS: dict[int, int] = {}
 
 
+def _x_lock_alive(lock_path: str) -> bool:
+    """Whether the X server lock file names a live process; drop it if stale."""
+    try:
+        with open(lock_path, encoding="utf-8", errors="replace") as handle:
+            pid = int(handle.readline().strip())
+    except (OSError, ValueError):
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        with contextlib.suppress(OSError):
+            os.unlink(lock_path)
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def _reserve_xvfb_number(exclude: set[int] | None = None) -> int | None:
     """Pick and reserve a display number atomically, even across processes."""
     import fcntl
@@ -442,13 +460,18 @@ def _reserve_xvfb_number(exclude: set[int] | None = None) -> int | None:
     skip = exclude or set()
     with _XVFB_LOCK:
         for number in range(90, 190):
-            if (
-                number in skip
-                or number in _XVFB_RESERVED
-                or os.path.exists(f"/tmp/.X11-unix/X{number}")
-                or os.path.exists(f"/tmp/.X{number}-lock")
-            ):
+            if number in skip or number in _XVFB_RESERVED:
                 continue
+            socket_path = f"/tmp/.X11-unix/X{number}"
+            x_lock_path = f"/tmp/.X{number}-lock"
+            if os.path.exists(x_lock_path) and _x_lock_alive(x_lock_path):
+                continue
+            if os.path.exists(socket_path):
+                if _display_socket_accepts(socket_path):
+                    continue
+                # No live server answers on a leftover socket.
+                with contextlib.suppress(OSError):
+                    os.unlink(socket_path)
             lock_path = os.path.join(tempfile.gettempdir(), f".astrbot-xvfb-{number}.lock")
             fd = -1
             try:
@@ -459,7 +482,7 @@ def _reserve_xvfb_number(exclude: set[int] | None = None) -> int | None:
                     with contextlib.suppress(OSError):
                         os.close(fd)
                 continue
-            if os.path.exists(f"/tmp/.X11-unix/X{number}"):
+            if os.path.exists(socket_path) or os.path.exists(x_lock_path):
                 with contextlib.suppress(OSError):
                     fcntl.flock(fd, fcntl.LOCK_UN)
                     os.close(fd)

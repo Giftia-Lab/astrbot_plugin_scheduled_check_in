@@ -972,6 +972,7 @@ class BaseCheckInAdapter(ABC):
             response.status not in (401, 403)
             or not (auth.oauth and auth.reused_session)
             or response.cloudflare
+            or self._turnstile_refusal_message(response)
         ):
             return response, auth
 
@@ -1533,39 +1534,33 @@ class NewApiAdapter(BaseCheckInAdapter):
             without blaming the credential.
         """
         blame = "站点签到要求 Turnstile 验证，并非凭据失效；"
-        # The page the station's own widget is on: same origin as the endpoint
-        # the token will be sent to, since a widget only issues tokens for the
-        # hostname its site key allows.
-        endpoint = urlsplit(self._action_url(self.checkin, _NEW_API_CHECKIN_PATH))
-        if endpoint.scheme in ("http", "https") and endpoint.netloc:
-            origin = f"{endpoint.scheme}://{endpoint.netloc}"
+        # The station root serving the check-in endpoint. A base_url with a
+        # path prefix is a different station from the host root, so keep the
+        # prefix when the endpoint lives under it.
+        endpoint_url = self._action_url(self.checkin, _NEW_API_CHECKIN_PATH)
+        endpoint = urlsplit(endpoint_url)
+        endpoint_origin = f"{endpoint.scheme}://{endpoint.netloc}"
+        if (
+            endpoint.scheme in ("http", "https")
+            and endpoint.netloc
+            and not (endpoint_url == self.base_url or endpoint_url.startswith(self.base_url + "/"))
+        ):
+            station_root = endpoint_origin
         else:
-            origin = self.base_url
-        page_url = f"{origin}/console/personal"
+            station_root = self.base_url
+        page_url = f"{station_root}/console/personal"
         if self.cloudflare is None:
             error = "浏览器不可用：未配置浏览器"
             self._record_step("Turnstile 浏览器", "GET", page_url, message=error)
             return "", f"{blame}{error}"
-        # The widget is rendered on the endpoint's origin; take its site key from
-        # that same station when the endpoint is a different host. Fall back to
-        # base_url for a reverse proxy that only hosts the check-in path.
-        roots = [origin] if origin == self.base_url else [origin, self.base_url]
-        sitekey, error, key_origin = "", "", origin
-        for root in roots:
-            response = await self._traced_request(
-                "GET", f"{root}/api/status", self._base_headers(), "获取 Turnstile 站点密钥"
-            )
-            payload, error = self._parse_json(response)
-            data = payload.get("data") if payload is not None else None
-            sitekey = str(data.get("turnstile_site_key") or "").strip() if isinstance(data, dict) else ""
-            if sitekey:
-                key_origin = root
-                break
+        response = await self._traced_request(
+            "GET", f"{station_root}/api/status", self._base_headers(), "获取 Turnstile 站点密钥"
+        )
+        payload, error = self._parse_json(response)
+        data = payload.get("data") if payload is not None else None
+        sitekey = str(data.get("turnstile_site_key") or "").strip() if isinstance(data, dict) else ""
         if not sitekey:
             return "", f"{blame}{error or '站点 /api/status 未提供 turnstile_site_key'}"
-        # Render on the host that issued the key: a widget only issues tokens
-        # for the hostnames its site key allows.
-        page_url = f"{key_origin}/console/personal"
         token, error = await self.cloudflare.turnstile_token(
             page_url,
             sitekey,

@@ -65,6 +65,7 @@ class FakeBrowser:
         self.widgets: list[tuple[str, str, str | None]] = []
         # Whether each of those was to check TLS certificates.
         self.verified: list[bool] = []
+        self.token_options: list[BrowserOptions] = []
         self.last_turnstile_error = ""
 
     async def request(self, request: BrowserRequest, options: BrowserOptions, clearance: Any = ()) -> BrowserOutcome:
@@ -79,6 +80,7 @@ class FakeBrowser:
     ) -> tuple[str, str]:
         self.widgets.append((url, sitekey, proxy))
         self.verified.append(verify)
+        self.token_options.append(options)
         if isinstance(self.token, Exception):
             raise self.token
         return self.token, "Chrome 153"
@@ -550,6 +552,7 @@ class TurnstileCheckInTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.success, result.message)
         self.assertEqual(result.message, "签到成功")
         self.assertEqual(browser.widgets, [(f"{BASE}/console/personal", "0xKEY", "http://p:1")])
+        self.assertEqual([options.headless for options in browser.token_options], [False])
         self.assertEqual(
             [call["url"] for call in session.calls if "/checkin" in call["url"]],
             [self.CHECKIN, f"{self.CHECKIN}?{TOKEN_QUERY}"],
@@ -752,21 +755,29 @@ class TurnstileCheckInTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Turnstile 校验失败", result.message)
         self.assertNotIn("凭据已失效", result.message)
 
-    async def test_a_fallback_site_key_renders_on_the_host_that_issued_it(self) -> None:
-        endpoint = "https://other.example.com/api/user/checkin"
-        session = self._session()
-        session.routes[("GET", "https://other.example.com/api/status")] = FakeResponse(
-            200, '{"success":true,"data":{}}'
-        )
-        session.routes[("POST", endpoint)] = FakeResponse(200, self.REFUSED)
-        session.routes[("POST", f"{endpoint}?{TOKEN_QUERY}")] = FakeResponse(
-            200, '{"success":true,"message":"签到成功"}'
-        )
-        site = self._site(checkin={"path": endpoint, "protocol": "post"})
+    async def test_a_path_prefix_station_uses_its_own_site_key(self) -> None:
+        """The host root may serve another station, so keep base_url's prefix."""
+        prefix = f"{BASE}/relay"
+        checkin = f"{prefix}/api/user/checkin"
+        session = FakeSession({
+            ("GET", f"{prefix}/api/user/self"): FakeResponse(
+                200, json.dumps({"success": True, "data": {"id": 7, "quota": 500000}})
+            ),
+            ("POST", checkin): FakeResponse(200, self.REFUSED),
+            ("GET", f"{prefix}/api/status"): FakeResponse(
+                200, '{"success":true,"data":{"turnstile_check":true,"turnstile_site_key":"0xPREFIX"}}'
+            ),
+            ("GET", f"{BASE}/api/status"): FakeResponse(
+                200, '{"success":true,"data":{"turnstile_check":true,"turnstile_site_key":"0xROOT"}}'
+            ),
+            ("POST", f"{checkin}?{TOKEN_QUERY}"): FakeResponse(
+                200, '{"success":true,"message":"签到成功"}'
+            ),
+        })
         browser = FakeBrowser()
-        result = await create_adapter(site, session, None, context(browser)).check_in()
+        result = await create_adapter(self._site(base_url=prefix), session, None, context(browser)).check_in()
         self.assertTrue(result.success, result.message)
-        self.assertEqual(browser.widgets[0], (f"{BASE}/console/personal", "0xKEY", "http://p:1"))
+        self.assertEqual(browser.widgets[0], (f"{prefix}/console/personal", "0xPREFIX", "http://p:1"))
 
     async def test_the_widget_uses_the_configured_endpoint_host(self) -> None:
         """A site key allows the hostname of the page it is rendered on."""
