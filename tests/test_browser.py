@@ -667,7 +667,7 @@ class TurnstileCheckInTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result.success)
         self.assertFalse(result.expired)
         self.assertIn("Turnstile 控件报错 600010", result.message)
-        self.assertIn("Cloudflare 判定当前浏览器环境异常", result.message)
+        self.assertIn("Cloudflare 的通用挑战失败", result.message)
 
     async def test_a_browser_found_missing_is_traced_on_every_later_site(self) -> None:
         missing = FakeBrowser()

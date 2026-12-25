@@ -130,6 +130,16 @@ _IGNORED_DEFAULT_ARGS = (
 # long a tick is given to take before the next one.
 _LOOK_SECONDS = 1.0
 _PRESS_RETRY_SECONDS = 6.0
+# Turnstile's error codes marked retryable (300*/600* generic challenge
+# failures, 110600/110620 timeouts, 200500 iframe load). Rebuild the widget
+# pages a few times while the configured timeout still has time left.
+_TURNSTILE_MAX_ATTEMPTS = 3
+_TURNSTILE_RETRY_DELAY = 1.0
+
+
+def _turnstile_error_retryable(code: str) -> bool:
+    """Whether Cloudflare marks this widget error code as retryable."""
+    return code.startswith(("110600", "110620", "200500", "300", "600"))
 
 # Cookies Cloudflare sets for a solved challenge. They are carried from one
 # request of a run to the next, so the challenge is solved once per run rather
@@ -926,23 +936,42 @@ class BrowserSolver:
                         )
 
                     try:
-                        for body in bodies:
-                            page = await context.new_page()
-                            pages.append(page)
-                            await page.route(
-                                lambda requested: _same_page(requested, url),
-                                fulfill(body),
-                            )
-                            await page.goto(
-                                url,
-                                wait_until="commit",
-                                timeout=max(1.0, deadline - time.monotonic()) * 1000,
-                            )
-                        token, next_look = "", 0.0
+                        token, next_look, attempts = "", 0.0, 0
                         # A page that stopped answering must not hold the browser,
                         # and every request queued behind it, past the deadline.
                         with contextlib.suppress(asyncio.TimeoutError):
                             while not token and time.monotonic() < deadline:
+                                if not pages:
+                                    if attempts:
+                                        if (
+                                            attempts >= _TURNSTILE_MAX_ATTEMPTS
+                                            or not _turnstile_error_retryable(self.last_turnstile_error)
+                                        ):
+                                            break
+                                        logger.warning(
+                                            "Turnstile widget error %s; retrying (%d/%d)",
+                                            self.last_turnstile_error,
+                                            attempts + 1,
+                                            _TURNSTILE_MAX_ATTEMPTS,
+                                        )
+                                        await asyncio.sleep(_TURNSTILE_RETRY_DELAY)
+                                        if time.monotonic() >= deadline:
+                                            break
+                                        self.last_turnstile_error = ""
+                                    for body in bodies:
+                                        page = await context.new_page()
+                                        pages.append(page)
+                                        await page.route(
+                                            lambda requested: _same_page(requested, url),
+                                            fulfill(body),
+                                        )
+                                        await page.goto(
+                                            url,
+                                            wait_until="commit",
+                                            timeout=max(1.0, deadline - time.monotonic()) * 1000,
+                                        )
+                                    attempts += 1
+                                    next_look = 0.0
                                 await asyncio.sleep(_POLL_SECONDS)
                                 for page in list(pages):
                                     value = await asyncio.wait_for(
@@ -977,7 +1006,7 @@ class BrowserSolver:
                                         with contextlib.suppress(Exception):
                                             await page.close()
                                 if not pages:
-                                    break
+                                    continue
                                 if not token and time.monotonic() >= next_look:
                                     pressed = False
                                     for page in pages:
