@@ -470,6 +470,24 @@ fetch('/mark/' + name).then(() => {
         self.assertEqual(sorted(set(self.marks)), ["other", "refused"])
         self.assertEqual(token, "0xKEY.other-region")
 
+    async def test_a_retryable_widget_error_rebuilds_the_widget(self) -> None:
+        page = """<html><body><script>
+window.__turnstileState = {token: '', error: ''};
+fetch('/mark/{script}').then(() => {
+  const attempts = Number(localStorage.getItem('attempts') || 0) + 1;
+  localStorage.setItem('attempts', String(attempts));
+  if (attempts === 1) window.__turnstileState.error = '300030';
+  else window.__turnstileState.token = '0xKEY.after-retry';
+});
+</script></body></html>"""
+        with mock.patch.object(browser_module, "_TURNSTILE_SCRIPTS", ("only",)), \
+                mock.patch.object(browser_module, "_TURNSTILE_PAGE", page):
+            token, _ = await self.solver.turnstile_token(
+                f"{self.base}/console/personal", "0xKEY", BrowserOptions(timeout=8, headless=True)
+            )
+        self.assertEqual(token, "0xKEY.after-retry")
+        self.assertEqual(self.marks, ["only", "only"])
+
     async def test_a_browser_command_that_stalls_ends_with_the_timeout(self) -> None:
         async def never(page: object) -> bool:
             await asyncio.Event().wait()

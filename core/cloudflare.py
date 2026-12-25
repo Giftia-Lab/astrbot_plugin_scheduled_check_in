@@ -384,7 +384,7 @@ class CloudflareContext:
             if detail:
                 message += f"（Turnstile 控件报错 {detail}"
                 if detail.startswith(("300", "600")):
-                    message += "，Cloudflare 判定当前浏览器环境异常，可改用 Chrome/Edge 或有头模式"
+                    message += "，Cloudflare 的通用挑战失败，可稍后重试或改用 Chrome/Edge"
                 message += "）"
             _record(record, step, "GET", page_url, message=message)
             return "", message
